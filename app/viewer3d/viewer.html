@@ -1,0 +1,437 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Warehouse Flow Optimization — 3D Replay</title>
+<style>
+  :root {
+    --bg: #0b111b;
+    --panel: #121a28;
+    --border: #233044;
+    --text: #e6edf5;
+    --muted: #8a9bb3;
+    --amber: #f59e0b;
+    --blue: #38bdf8;
+    --green: #34d399;
+    --red: #f87171;
+    --cold: #60a5fa;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; height: 100%; overflow: hidden;
+    background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  #app { display: flex; flex-direction: column; height: 100vh; }
+  header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--border);
+    gap: 12px; flex-wrap: wrap;
+  }
+  .title-block h1 { margin: 0; font-size: 15px; font-weight: 700; letter-spacing: 0.02em; }
+  .title-block .note { font-size: 11px; color: var(--amber); margin-top: 2px; }
+  .kpis { display: flex; gap: 16px; align-items: center; font-size: 12px; }
+  .kpi { background: rgba(255,255,255,0.03); border: 1px solid var(--border); padding: 5px 10px; border-radius: 6px; }
+  .kpi .lbl { color: var(--muted); font-size: 10px; text-transform: uppercase; }
+  .kpi .val { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 14px; font-weight: 700; }
+  main { position: relative; flex: 1; display: flex; min-height: 0; }
+  #viewport { flex: 1; display: block; cursor: grab; background: radial-gradient(circle at 50% 45%, #131e30 0%, #090e17 100%); }
+  #viewport:active { cursor: grabbing; }
+  aside {
+    width: 270px; background: var(--panel); border-left: 1px solid var(--border);
+    padding: 12px; overflow-y: auto; font-size: 12px; display: flex; flex-direction: column; gap: 12px;
+  }
+  .card { background: rgba(255,255,255,0.02); border: 1px solid var(--border); border-radius: 6px; padding: 10px; }
+  .card h3 { margin: 0 0 8px 0; font-size: 11px; text-transform: uppercase; color: var(--muted); letter-spacing: 0.05em; }
+  .row { display: flex; justify-content: space-between; margin-bottom: 4px; font-family: ui-monospace, monospace; font-size: 11px; }
+  .badge { display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 10px; font-weight: 600; }
+  .badge.derived { background: rgba(245, 158, 11, 0.18); color: var(--amber); }
+  .badge.live { background: rgba(52, 211, 153, 0.18); color: var(--green); }
+  .legend-item { display: flex; align-items: center; gap: 6px; margin-bottom: 4px; font-size: 11px; }
+  .swatch { width: 10px; height: 10px; border-radius: 2px; }
+  footer {
+    display: flex; align-items: center; gap: 10px; padding: 10px 16px;
+    background: var(--panel); border-top: 1px solid var(--border);
+  }
+  button {
+    background: #1d2b3f; color: var(--text); border: 1px solid var(--border);
+    padding: 6px 12px; border-radius: 5px; cursor: pointer; font-size: 12px; font-weight: 600;
+  }
+  button:hover { background: #283b56; }
+  input[type="range"] { flex: 1; accent-color: var(--amber); }
+  select {
+    background: #1d2b3f; color: var(--text); border: 1px solid var(--border);
+    padding: 5px 8px; border-radius: 5px; font-size: 12px;
+  }
+  #clock { font-family: ui-monospace, monospace; font-size: 13px; min-width: 110px; text-align: right; }
+  .help { font-size: 10px; color: var(--muted); }
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <div class="title-block">
+      <h1 id="run-title">Warehouse Flow Optimization — 3D Replay</h1>
+      <div class="note" id="geom-note"></div>
+    </div>
+    <div class="kpis">
+      <div class="kpi"><div class="lbl">Staging</div><div class="val" id="kpi-staging">0</div></div>
+      <div class="kpi"><div class="lbl">Picks Done</div><div class="val" id="kpi-picks">0</div></div>
+      <div class="kpi"><div class="lbl">Shipped</div><div class="val" id="kpi-shipped">0</div></div>
+      <div class="kpi"><div class="lbl">Missed</div><div class="val" id="kpi-missed" style="color:var(--red)">0</div></div>
+    </div>
+  </header>
+  <main>
+    <canvas id="viewport"></canvas>
+    <aside>
+      <div class="card">
+        <h3>Resources</h3>
+        <div id="resource-list"></div>
+      </div>
+      <div class="card">
+        <h3>Dock Doors &amp; Trucks</h3>
+        <div id="truck-list"></div>
+      </div>
+      <div class="card">
+        <h3>Legend</h3>
+        <div class="legend-item"><span class="swatch" style="background:#38bdf8"></span>Picker (simulated / live)</div>
+        <div class="legend-item"><span class="swatch" style="background:#f59e0b"></span>Picker (derived stop timing)</div>
+        <div class="legend-item"><span class="swatch" style="background:#34d399"></span>Putaway Worker</div>
+        <div class="legend-item"><span class="swatch" style="background:#60a5fa"></span>Cold Zone Rack</div>
+        <div class="legend-item"><span class="swatch" style="background:#fb923c"></span>High Pick Heat Bin</div>
+        <div class="help">Drag: orbit · Shift+Drag / Right-Drag: pan · Wheel: zoom</div>
+      </div>
+    </aside>
+  </main>
+  <footer>
+    <button id="btn-play">Play</button>
+    <button id="btn-reset">Reset View</button>
+    <input id="scrubber" type="range" min="0" max="1000" value="0">
+    <select id="speed">
+      <option value="1">1x</option>
+      <option value="10">10x</option>
+      <option value="30" selected>30x</option>
+      <option value="60">60x</option>
+      <option value="120">120x</option>
+    </select>
+    <div id="clock">00:00:00</div>
+  </footer>
+</div>
+
+<script id="replay-data" type="application/json">__REPLAY_BUNDLE_JSON__</script>
+<script>
+(function () {
+  "use strict";
+  const bundle = JSON.parse(document.getElementById("replay-data").textContent);
+
+  document.getElementById("geom-note").textContent = bundle.geometry_note || "";
+  const meta = bundle.meta || {};
+  if (meta.run_id || meta.scenario) {
+    document.getElementById("run-title").textContent =
+      `3D Replay · ${meta.run_id || "run"} (${meta.scenario || "scenario"})`;
+  }
+
+  const layout = bundle.layout;
+  const bins = layout.bins || [];
+  const visual = layout.visual || {};
+  const rackDepth = visual.rack_depth || 1.0;
+  const binWidth = visual.bin_width || 1.1;
+  const binHeight = visual.bin_height || 1.4;
+  const crossAisles = layout.cross_aisles || [];
+  const doors = layout.doors || [];
+  const staging = layout.staging;
+  const receiving = layout.receiving;
+  const tracks = bundle.tracks || {};
+  const pickEvents = bundle.bin_pick_events || [];
+  const trucks = bundle.trucks || [];
+  const stagingSeries = bundle.staging_series || [[0, 0]];
+  const misses = bundle.misses || [];
+
+  // Compute world center for camera target.
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  for (const b of bins) {
+    if (b.x < minX) minX = b.x; if (b.x > maxX) maxX = b.x;
+    if (b.y < minY) minY = b.y; if (b.y > maxY) maxY = b.y;
+  }
+  if (!isFinite(minX)) { minX = 0; maxX = 10; minY = -6; maxY = 12; }
+  const cx0 = (minX + maxX) * 0.5;
+  const cy0 = (minY + maxY) * 0.5;
+  const worldSpan = Math.max(maxX - minX, maxY - minY, 16);
+
+  const cam = {
+    yaw: -0.62,
+    pitch: 0.68,
+    dist: worldSpan * 1.45,
+    tx: cx0,
+    ty: cy0 - 1.5,
+    tz: 1.0,
+  };
+
+  const canvas = document.getElementById("viewport");
+  const ctx = canvas.getContext("2d");
+
+  function resize() {
+    const r = canvas.parentElement.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.max(300, Math.floor((r.width - 270) * dpr));
+    canvas.height = Math.max(240, Math.floor(r.height * dpr));
+    canvas.style.width = Math.max(300, r.width - 270) + "px";
+    canvas.style.height = r.height + "px";
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  window.addEventListener("resize", resize);
+  resize();
+
+  function project(x, y, z) {
+    const dx = x - cam.tx, dy = y - cam.ty, dz = z - cam.tz;
+    const cy = Math.cos(cam.yaw), sy = Math.sin(cam.yaw);
+    const cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
+    const rx = cy * dx - sy * dy;
+    const ry = sy * dx + cy * dy;
+    const yCam = cp * ry + sp * dz;
+    const zCam = -sp * ry + cp * dz;
+    const depth = cam.dist + yCam;
+    if (depth <= 0.5) return null;
+    const w = canvas.clientWidth || 800;
+    const h = canvas.clientHeight || 600;
+    const fov = Math.min(w, h) * 0.95;
+    return {
+      sx: w * 0.5 + (rx / depth) * fov,
+      sy: h * 0.55 - (zCam / depth) * fov,
+      depth: depth,
+      scale: fov / depth,
+    };
+  }
+
+  function drawQuad(pts, fill, stroke) {
+    const p = pts.map(([x, y, z]) => project(x, y, z));
+    if (p.some((v) => v === null)) return;
+    ctx.beginPath();
+    ctx.moveTo(p[0].sx, p[0].sy);
+    for (let i = 1; i < p.length; i++) ctx.lineTo(p[i].sx, p[i].sy);
+    ctx.closePath();
+    if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+    if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = 0.7; ctx.stroke(); }
+  }
+
+  function drawBox(cx, cy, z0, wx, wy, hz, topCol, sideCol, edgeCol) {
+    const hx = wx * 0.5, hy = wy * 0.5, z1 = z0 + hz;
+    // Draw visible side faces based on yaw quadrant + top face.
+    const vx = Math.sin(cam.yaw), vy = -Math.cos(cam.yaw);
+    if (vy < 0) drawQuad([[cx - hx, cy - hy, z0], [cx + hx, cy - hy, z0], [cx + hx, cy - hy, z1], [cx - hx, cy - hy, z1]], sideCol, edgeCol);
+    else drawQuad([[cx - hx, cy + hy, z0], [cx + hx, cy + hy, z0], [cx + hx, cy + hy, z1], [cx - hx, cy + hy, z1]], sideCol, edgeCol);
+    if (vx < 0) drawQuad([[cx - hx, cy - hy, z0], [cx - hx, cy + hy, z0], [cx - hx, cy + hy, z1], [cx - hx, cy - hy, z1]], sideCol, edgeCol);
+    else drawQuad([[cx + hx, cy - hy, z0], [cx + hx, cy + hy, z0], [cx + hx, cy + hy, z1], [cx + hx, cy - hy, z1]], sideCol, edgeCol);
+    drawQuad([[cx - hx, cy - hy, z1], [cx + hx, cy - hy, z1], [cx + hx, cy + hy, z1], [cx - hx, cy + hy, z1]], topCol, edgeCol);
+  }
+
+  function heatColor(ratio, isCold) {
+    if (ratio <= 0) return isCold ? ["rgba(59,130,246,0.42)", "rgba(37,99,235,0.28)"] : ["rgba(71,85,105,0.42)", "rgba(51,65,85,0.28)"];
+    const t = Math.min(1, ratio);
+    const r = Math.round(56 + 199 * t);
+    const g = Math.round(189 - 90 * t);
+    const b = Math.round(248 - 208 * t);
+    return [`rgba(${r},${g},${b},0.85)`, `rgba(${Math.round(r*0.7)},${Math.round(g*0.7)},${Math.round(b*0.7)},0.65)`];
+  }
+
+  function sampleTrack(kf, t) {
+    if (!kf || kf.length === 0) return null;
+    if (t <= kf[0].t) return kf[0];
+    const last = kf[kf.length - 1];
+    if (t >= last.t) return last;
+    let lo = 0, hi = kf.length - 1;
+    while (lo + 1 < hi) {
+      const mid = (lo + hi) >> 1;
+      if (kf[mid].t <= t) lo = mid; else hi = mid;
+    }
+    const a = kf[lo], b = kf[hi];
+    const dt = b.t - a.t;
+    const f = dt > 1e-6 ? (t - a.t) / dt : 0;
+    return {
+      t, x: a.x + (b.x - a.x) * f, y: a.y + (b.y - a.y) * f,
+      derived: b.derived, wo_id: b.wo_id || a.wo_id,
+    };
+  }
+
+  function stagingAt(t) {
+    let val = 0;
+    for (const [ts, cnt] of stagingSeries) {
+      if (ts <= t) val = cnt; else break;
+    }
+    return val;
+  }
+
+  function formatClock(sec) {
+    const s = Math.max(0, Math.floor(sec));
+    const d = Math.floor(s / 86400);
+    const h = Math.floor((s % 86400) / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const ss = s % 60;
+    const p = (n) => String(n).padStart(2, "0");
+    return (d > 0 ? `D${d} ` : "") + `${p(h)}:${p(m)}:${p(ss)}`;
+  }
+
+  let simTime = bundle.t_min;
+  let playing = true;
+  let lastWall = performance.now();
+
+  const btnPlay = document.getElementById("btn-play");
+  const scrubber = document.getElementById("scrubber");
+  const speedSel = document.getElementById("speed");
+  const clockEl = document.getElementById("clock");
+
+  btnPlay.onclick = () => { playing = !playing; btnPlay.textContent = playing ? "Pause" : "Play"; };
+  document.getElementById("btn-reset").onclick = () => {
+    cam.yaw = -0.62; cam.pitch = 0.68; cam.dist = worldSpan * 1.45;
+    cam.tx = cx0; cam.ty = cy0 - 1.5; cam.tz = 1.0;
+  };
+  scrubber.oninput = () => {
+    const frac = Number(scrubber.value) / 1000;
+    simTime = bundle.t_min + frac * Math.max(bundle.t_max - bundle.t_min, 1);
+  };
+
+  let dragging = false, panMode = false, lx = 0, ly = 0;
+  canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+  canvas.addEventListener("mousedown", (e) => {
+    dragging = true; panMode = e.shiftKey || e.button === 2; lx = e.clientX; ly = e.clientY;
+  });
+  window.addEventListener("mouseup", () => { dragging = false; });
+  window.addEventListener("mousemove", (e) => {
+    if (!dragging) return;
+    const dx = e.clientX - lx, dy = e.clientY - ly;
+    lx = e.clientX; ly = e.clientY;
+    if (panMode) {
+      const sp = cam.dist * 0.0015;
+      cam.tx -= dx * sp * Math.cos(cam.yaw);
+      cam.ty += dx * sp * Math.sin(cam.yaw);
+      cam.tz += dy * sp;
+    } else {
+      cam.yaw += dx * 0.007;
+      cam.pitch = Math.max(0.15, Math.min(1.45, cam.pitch + dy * 0.007));
+    }
+  });
+  canvas.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    cam.dist = Math.max(6, Math.min(worldSpan * 4, cam.dist * (1 + e.deltaY * 0.001)));
+  }, { passive: false });
+
+  function render(now) {
+    const dtWall = Math.min(0.1, (now - lastWall) / 1000);
+    lastWall = now;
+    const span = Math.max(bundle.t_max - bundle.t_min, 1);
+    if (playing) {
+      simTime += dtWall * Number(speedSel.value);
+      if (simTime > bundle.t_max) simTime = bundle.t_min;
+      scrubber.value = Math.round(((simTime - bundle.t_min) / span) * 1000);
+    }
+    clockEl.textContent = formatClock(simTime);
+
+    const w = canvas.clientWidth || 800, h = canvas.clientHeight || 600;
+    ctx.clearRect(0, 0, w, h);
+
+    // Floor slab
+    drawQuad(
+      [[minX - 4, minY - 8, 0], [maxX + 4, minY - 8, 0], [maxX + 4, maxY + 3, 0], [minX - 4, maxY + 3, 0]],
+      "rgba(18, 28, 44, 0.75)", "rgba(56, 189, 248, 0.14)"
+    );
+
+    // Cross aisles
+    for (const ca of crossAisles) {
+      const p0 = project(minX - 2, ca.y, 0.02), p1 = project(maxX + 2, ca.y, 0.02);
+      if (p0 && p1) {
+        ctx.beginPath(); ctx.moveTo(p0.sx, p0.sy); ctx.lineTo(p1.sx, p1.sy);
+        ctx.strokeStyle = "rgba(245, 158, 11, 0.45)"; ctx.setLineDash([5, 4]); ctx.lineWidth = 1.2; ctx.stroke();
+        ctx.setLineDash([]);
+      }
+    }
+
+    // Staging & Receiving zones
+    const stCount = stagingAt(simTime);
+    drawBox(staging.x, staging.y, 0, staging.w, staging.d, 0.15 + Math.min(2.5, stCount * 0.08),
+      "rgba(52, 211, 153, 0.55)", "rgba(16, 185, 129, 0.35)", "rgba(52, 211, 153, 0.8)");
+    drawBox(receiving.x, receiving.y, 0, 2.5, 2.0, 0.3,
+      "rgba(167, 139, 250, 0.55)", "rgba(139, 92, 246, 0.35)", "rgba(167, 139, 250, 0.8)");
+
+    // Doors & active trucks
+    const truckHtml = [];
+    for (const d of doors) {
+      drawBox(d.x, d.y, 0, 2.4, 1.2, 0.25, "rgba(100,116,139,0.5)", "rgba(71,85,105,0.4)", "#94a3b8");
+    }
+    for (const tr of trucks) {
+      const active = tr.arrived_s !== null && simTime >= tr.arrived_s && (tr.departed_s === null || simTime <= tr.departed_s);
+      const state = tr.departed_s !== null && simTime > tr.departed_s ? "DEPARTED"
+        : (tr.loading_s !== null && simTime >= tr.loading_s ? "LOADING"
+        : (tr.docked_s !== null && simTime >= tr.docked_s ? "AT DOOR"
+        : (active ? "YARD" : "PLANNED")));
+      if (active && tr.door_id) {
+        const door = doors.find((d) => d.bin_id === tr.door_id);
+        if (door) {
+          const isLoad = state === "LOADING";
+          drawBox(door.x, door.y - 2.2, 0.1, 2.2, 3.8, 1.8,
+            isLoad ? "rgba(245,158,11,0.85)" : "rgba(56,189,248,0.8)",
+            isLoad ? "rgba(217,119,6,0.7)" : "rgba(2,132,199,0.7)", "#e2e8f0");
+        }
+      }
+      truckHtml.push(`<div class="row"><span>${tr.tu_id}</span><span>${state} (${tr.orders_loaded})</span></div>`);
+    }
+    document.getElementById("truck-list").innerHTML = truckHtml.join("");
+
+    // Count picks up to simTime
+    const binPicks = new Uint16Array(bins.length);
+    let totalPicks = 0;
+    for (const [ts, bidx] of pickEvents) {
+      if (ts <= simTime) { binPicks[bidx]++; totalPicks++; } else break;
+    }
+    let maxPicks = 1;
+    for (const b of bins) if (b.total_picks > maxPicks) maxPicks = b.total_picks;
+
+    // Sort bins back-to-front by projected depth for clean painter's order
+    const binOrder = bins.map((b, i) => {
+      const p = project(b.x, b.y, b.z + binHeight * 0.5);
+      return { i, b, d: p ? p.depth : -1 };
+    }).filter((item) => item.d > 0).sort((a, b) => b.d - a.d);
+
+    for (const { i, b } of binOrder) {
+      const [topC, sideC] = heatColor(binPicks[i] / maxPicks, b.section === "COLD");
+      drawBox(b.x, b.y, b.z, rackDepth, binWidth, binHeight * 0.85, topC, sideC, "rgba(15,23,42,0.45)");
+    }
+
+    // Draw resource tracks & animated avatars
+    const resHtml = [];
+    for (const id of Object.keys(tracks).sort()) {
+      const tr = tracks[id];
+      const pos = sampleTrack(tr.keyframes, simTime);
+      if (!pos) continue;
+      const isPut = tr.actor_kind === "PUTAWAY";
+      const col = isPut ? "#34d399" : (pos.derived ? "#f59e0b" : "#38bdf8");
+      drawBox(pos.x, pos.y, 0.05, 0.75, 0.75, 1.5, col, col, "#0f172a");
+      const pLbl = project(pos.x, pos.y, 1.9);
+      if (pLbl) {
+        ctx.fillStyle = "#f8fafc"; ctx.font = "bold 11px ui-monospace, monospace";
+        ctx.textAlign = "center"; ctx.fillText(id, pLbl.sx, pLbl.sy);
+      }
+      const badge = pos.wo_id
+        ? `<span class="badge ${pos.derived ? "derived" : "live"}">${pos.wo_id}</span>`
+        : `<span class="badge">IDLE</span>`;
+      resHtml.push(`<div class="row"><span>${id}</span>${badge}</div>`);
+    }
+    document.getElementById("resource-list").innerHTML = resHtml.join("");
+
+    // Live KPIs
+    let shippedNow = 0;
+    for (const tr of trucks) if (tr.departed_s !== null && tr.departed_s <= simTime) shippedNow += tr.orders_loaded;
+    let missedNow = 0;
+    for (const m of misses) if (m.t_s <= simTime) missedNow++;
+    document.getElementById("kpi-staging").textContent = stCount;
+    document.getElementById("kpi-picks").textContent = totalPicks;
+    document.getElementById("kpi-shipped").textContent = shippedNow;
+    document.getElementById("kpi-missed").textContent = missedNow;
+
+    requestAnimationFrame(render);
+  }
+  requestAnimationFrame(render);
+})();
+</script>
+</body>
+</html>
