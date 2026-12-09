@@ -172,7 +172,7 @@ def fit_from_transactions(
     daily = transactions.groupby("invoice_date")["quantity"].sum()
     daily.index = pd.to_datetime(daily.index)
 
-    weekday_mean = daily.groupby(daily.index.dayofweek).mean()
+    weekday_mean = daily.groupby(daily.index.day_of_week).mean()
     weekday_factors = (weekday_mean / weekday_mean.mean()).reindex(range(7), fill_value=1.0)
 
     month_mean = daily.groupby(daily.index.month).mean()

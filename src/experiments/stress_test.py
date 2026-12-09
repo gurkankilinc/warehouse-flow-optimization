@@ -24,6 +24,7 @@ import dataclasses
 
 import numpy as np
 import pandas as pd
+from scipy import stats
 
 from config import CONFIG, REPORTS_DIR
 from src.calibration.fit_parameters import load_calibration
@@ -129,15 +130,17 @@ def summarise(raw: pd.DataFrame, kpi: str = "on_time_rate") -> pd.DataFrame:
         delta = group["optimized"] - group["baseline"]
         n = len(delta)
         sem = delta.std(ddof=1) / np.sqrt(n) if n > 1 else 0.0
+        # Use Student's t critical value rather than normal 1.96 because n=5 replications gives df=4.
+        t_crit = float(stats.t.ppf(0.975, df=n - 1)) if n > 1 else 0.0
         rows.append(
             {
                 "condition": condition,
                 "baseline": group["baseline"].mean(),
                 "optimized": group["optimized"].mean(),
                 "delta": delta.mean(),
-                "ci95_low": delta.mean() - 1.96 * sem,
-                "ci95_high": delta.mean() + 1.96 * sem,
-                "holds_up": delta.mean() - 1.96 * sem > 0,
+                "ci95_low": delta.mean() - t_crit * sem,
+                "ci95_high": delta.mean() + t_crit * sem,
+                "holds_up": delta.mean() - t_crit * sem > 0,
             }
         )
     order = ["normal", "demand_surge", "truck_delay_heavy", "picker_shortage"]

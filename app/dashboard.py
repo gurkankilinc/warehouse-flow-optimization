@@ -4,14 +4,16 @@ Run with::
 
     streamlit run app/dashboard.py
 
-Six views, one per question the project answers:
+Eight views, one per question the project answers:
 
-  Overview       what problem, what goal, what solution, what to do about it
-  Warehouse      the facility in detail, and where the demand actually sits
-  Optimization   what is optimized, on what horizon, by what method, for what gain
-  Journey        one order's physical trip through the building, animated
-  Putaway        a pallet arrives — which slot, and why
-  Results        the measured evidence, including what did not work
+  Overview          what problem, what goal, what solution, what to do about it
+  Warehouse         the facility in detail, and where the demand actually sits
+  Placement         weekly slot assignment (ABC vs forecast x urgency)
+  Evacuation        dispatch, batching, routing, and dock loading layers
+  Journey           one order's physical trip through the building, animated
+  Optimization Map  how every optimization layer maps onto the floor and flow
+  Putaway           a pallet arrives — which slot, and why
+  Results           the measured evidence, including what did not work
 
 Everything is read from artefacts the pipeline produced. The dashboard never
 trains a model: if the cache is missing it says which command to run rather than
@@ -147,41 +149,76 @@ def card(title: str, body_md: str, kind: str = "accent") -> None:
 # ----------------------------------------------------------------------
 
 
-def draw_layer_diagram(lang: str, gains: dict[str, float]):
-    """The three decision layers, their inputs, methods and measured gain."""
-    fig, ax = new_figure(8.4, 4.6)
+def _gain_label(deltas, scenario: str, lang: str, *, distance: bool = False):
+    """Headline and caption for one layer, read from the paired-difference table.
+
+    A gain whose 95% interval straddles zero is shown as "~ 0", never as the
+    point estimate. Printing "+0.1 pp" for slotting would present a number the
+    data cannot tell apart from no effect as if it were a finding.
+    """
+    tr = lang == "tr"
+    if deltas is None:
+        return None, None
+    if distance:
+        row = deltas[(deltas["kpi"] == "distance_per_line_m") & (deltas["scenario"] == scenario)]
+        if row.empty:
+            return None, None
+        return f"{row['relative_pct'].iloc[0]:+.1f}%", ("yürüme mesafesi" if tr else "walking distance")
+    row = deltas[(deltas["kpi"] == "on_time_rate") & (deltas["scenario"] == scenario)]
+    if row.empty:
+        return None, None
+    r = row.iloc[0]
+    lo, hi, mean = 100 * r.delta_ci95_low, 100 * r.delta_ci95_high, 100 * r.delta_mean
+    if lo <= 0.0 <= hi:
+        return "≈ 0 pp", ("zamanında sevk · aralık sıfırı kesiyor" if tr
+                          else "on-time · interval crosses zero")
+    return f"{mean:+.1f} pp", ("zamanında sevk" if tr else "on-time rate")
+
+
+def draw_layer_diagram(lang: str, deltas):
+    """The decision layers of both halves of shipping, with their measured gain."""
+    fig, ax = new_figure(8.4, 5.6)
     ax.set_xlim(0, 10)
-    ax.set_ylim(0, 7.2)
+    ax.set_ylim(0, 9.2)
     ax.axis("off")
 
     tr = lang == "tr"
     layers = [
         {
-            "y": 5.2,
-            "title": "TAKTİK  ·  haftalık" if tr else "TACTICAL  ·  weekly",
+            "y": 7.2,
+            "title": "1 · YERLEŞTİRME  ·  haftalık" if tr else "1 · PLACEMENT  ·  weekly",
             "decision": "Hangi ürün hangi rafta?" if tr else "Which SKU in which slot?",
             "input": "Talep tahmini × aciliyet" if tr else "Forecast demand x urgency",
             "method": "Kısıtlı atama" if tr else "Constrained assignment",
-            "gain": gains.get("slotting_only"),
+            "gain": _gain_label(deltas, "slotting_only", lang),
             "colour": PALETTE["blue"],
         },
         {
-            "y": 3.2,
-            "title": "OPERASYONEL  ·  dakikalar" if tr else "OPERATIONAL  ·  minutes",
+            "y": 5.2,
+            "title": "2 · TAHLİYE, TOPLAMA  ·  dakikalar" if tr else "2 · EVACUATION, PICKING  ·  minutes",
             "decision": "Sıradaki sipariş hangisi?" if tr else "Which order is picked next?",
             "input": "Teslim süresi, tahmini süre" if tr else "Deadline, predicted pick time",
             "method": "Triage (Moore-Hodgson)",
-            "gain": gains.get("dispatch_only"),
+            "gain": _gain_label(deltas, "dispatch_only", lang),
             "colour": PALETTE["amber"],
         },
         {
-            "y": 1.2,
-            "title": "ANLIK  ·  saniyeler" if tr else "IMMEDIATE  ·  seconds",
+            "y": 3.2,
+            "title": "2 · TAHLİYE, ROTA  ·  saniyeler" if tr else "2 · EVACUATION, ROUTE  ·  seconds",
             "decision": "Duraklar hangi sırayla?" if tr else "In what sequence are stops visited?",
             "input": "Raf koordinatları" if tr else "Slot coordinates",
             "method": "En yakın komşu + 2-opt" if tr else "Nearest neighbour + 2-opt",
-            "gain": gains.get("routing_only"),
+            "gain": _gain_label(deltas, "routing_only", lang, distance=True),
             "colour": PALETTE["green"],
+        },
+        {
+            "y": 1.2,
+            "title": "2 · TAHLİYE, YÜKLEME  ·  kapıda" if tr else "2 · EVACUATION, LOADING  ·  at the door",
+            "decision": "Araca önce ne yüklenir?" if tr else "What goes on the deck first?",
+            "input": "Kurtarılabilir mi, yükleme maliyeti" if tr else "Still savable? Loading cost",
+            "method": "Triage" ,
+            "gain": _gain_label(deltas, "loading_only", lang),
+            "colour": PALETTE["cold"],
         },
     ]
 
@@ -205,29 +242,25 @@ def draw_layer_diagram(lang: str, gains: dict[str, float]):
             f"← {layer['input']}      ⚙ {layer['method']}",
             color=PALETTE["steel"], fontsize=7.5,
         )
-        if layer["gain"] is not None:
+        headline, caption = layer["gain"]
+        if headline is not None:
             ax.text(
-                9.4, y + 0.05,
-                f"{layer['gain']:+.1f} pp",
+                9.4, y + 0.05, headline,
                 color=layer["colour"], fontsize=13, weight="bold", ha="right",
                 family="monospace",
             )
-            ax.text(
-                9.4, y - 0.42,
-                "zamanında sevk" if tr else "on-time rate",
-                color=PALETTE["steel"], fontsize=7, ha="right",
-            )
+            ax.text(9.4, y - 0.42, caption, color=PALETTE["steel"], fontsize=7, ha="right")
 
-    for y0, y1 in ((5.2 - 0.75, 3.2 + 0.8), (3.2 - 0.75, 1.2 + 0.8)):
+    for upper, lower in ((7.2, 5.2), (5.2, 3.2), (3.2, 1.2)):
         ax.annotate(
-            "", xy=(5.0, y1), xytext=(5.0, y0),
+            "", xy=(5.0, lower + 0.8), xytext=(5.0, upper - 0.75),
             arrowprops=dict(arrowstyle="-|>", color=PALETTE["steel_dim"], lw=1.2),
         )
 
     ax.text(
-        5.0, 6.85,
-        "Talep tahmini (ML-1) taktik katmanı besler" if tr
-        else "The demand forecast (ML-1) feeds the tactical layer",
+        5.0, 8.85,
+        "Talep tahmini (ML-1) yerleştirmeyi besler" if tr
+        else "The demand forecast (ML-1) feeds placement",
         color=PALETTE["steel"], fontsize=8, ha="center", style="italic",
     )
     return fig
@@ -532,14 +565,7 @@ def view_optimization_map(lang: str, tables, context):
     st.markdown(t("map_intro", lang))
 
     deltas = get_report("scenario_deltas.csv")
-    gains: dict[str, float] = {}
-    if deltas is not None:
-        on_time = deltas[deltas["kpi"] == "on_time_rate"]
-        gains = {
-            row.scenario: 100 * row.delta_mean for row in on_time.itertuples(index=False)
-        }
-
-    st.pyplot(draw_layer_diagram(lang, gains), use_container_width=True)
+    st.pyplot(draw_layer_diagram(lang, deltas), use_container_width=True)
 
     st.subheader(t("map_flow_h", lang))
     st.pyplot(draw_order_stages(lang), use_container_width=True)
@@ -547,40 +573,51 @@ def view_optimization_map(lang: str, tables, context):
     st.subheader(t("map_table_h", lang))
     tr = lang == "tr"
 
-    def gain_text(key: str, distance_key: str | None = None) -> str:
+    def gain_text(key: str, *, distance: bool = False) -> str:
         parts = []
-        if key in gains:
-            parts.append(f"{gains[key]:+.1f} pp {'zamanında' if tr else 'on-time'}")
-        if deltas is not None and distance_key:
-            dist = deltas[(deltas["kpi"] == "distance_per_line_m") & (deltas["scenario"] == key)]
-            if not dist.empty:
-                parts.append(f"{dist['relative_pct'].iloc[0]:+.1f}% {'mesafe' if tr else 'distance'}")
+        on_time, caption = _gain_label(deltas, key, lang)
+        if on_time is not None:
+            parts.append(f"{on_time} {'zamanında' if tr else 'on-time'}"
+                         + (" (aralık sıfırı kesiyor)" if tr and on_time.startswith("≈")
+                            else " (interval crosses zero)" if on_time.startswith("≈") else ""))
+        if distance:
+            dist, _ = _gain_label(deltas, key, lang, distance=True)
+            if dist is not None:
+                parts.append(f"{dist} {'mesafe' if tr else 'distance'}")
         return " · ".join(parts) if parts else "—"
 
     rows = [
         (
-            "Taktik" if tr else "Tactical",
+            "Yerleştirme" if tr else "Placement",
             "Haftalık" if tr else "Weekly",
             "Ürün → raf gözü" if tr else "SKU to slot",
             "ABC (geçmiş talep)" if tr else "ABC on trailing demand",
             "Tahmin × aciliyet, kısıtlı atama" if tr else "Forecast x urgency, constrained assignment",
-            gain_text("slotting_only", "slotting_only"),
+            gain_text("slotting_only", distance=True),
         ),
         (
-            "Operasyonel" if tr else "Operational",
+            "Tahliye · toplama" if tr else "Evacuation · picking",
             "Dakikalar" if tr else "Minutes",
             "Sıradaki sipariş + gruplama" if tr else "Next order + batching",
             "EDD (en erken teslim)" if tr else "EDD (earliest due date)",
             "Triage (Moore-Hodgson)",
-            gain_text("dispatch_only", "dispatch_only"),
+            gain_text("dispatch_only", distance=True),
         ),
         (
-            "Anlık" if tr else "Immediate",
+            "Tahliye · rota" if tr else "Evacuation · route",
             "Saniyeler" if tr else "Seconds",
             "Durak sırası" if tr else "Stop sequence",
             "S-shape",
             "En yakın komşu + 2-opt" if tr else "Nearest neighbour + 2-opt",
-            gain_text("routing_only", "routing_only"),
+            gain_text("routing_only", distance=True),
+        ),
+        (
+            "Tahliye · yükleme" if tr else "Evacuation · loading",
+            "Kapıda" if tr else "At the door",
+            "Araca ne yüklenir" if tr else "What goes on the deck",
+            "FIFO (hazırlama sırası)" if tr else "FIFO (staging order)",
+            "Triage",
+            gain_text("loading_only"),
         ),
     ]
     st.dataframe(
@@ -898,6 +935,8 @@ def view_journey(lang: str, tables, context):
             + picking.per_line_time_s * np.arange(1, len(n_order) + 1)
             + picking.per_unit_time_s
             * np.cumsum(stops["units"].to_numpy()[n_order])
+            + picking.level_penalty_s
+            * np.cumsum(stops["level"].to_numpy()[n_order])
             + picking.setup_time_s
         )
         / 60.0,

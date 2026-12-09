@@ -14,15 +14,14 @@ information used:
 
 Why least-slack loses to EDD here
 ---------------------------------
-It is the natural next step after EDD and it measurably *hurts* (96.6% on-time
-against EDD's 97.0% in this warehouse). The reason is that the two rules
-optimise different things. Least-slack minimises maximum lateness, so among
-orders due at the same time it starts the **longest** one first. The KPI here
-is the *number* of orders that miss their truck, and by that measure spending
-forty minutes rescuing one large order while five small ones expire is a bad
-trade. Least-slack also pushes big orders to the front of the queue, where they
-fill a cart on their own and destroy the batching that shorter orders would
-have shared.
+It is the natural next step after EDD and it measurably *hurts*: in `dispatch_study`
+it misses 9.79% of trucks against EDD's 6.90%. The reason is that the two rules
+optimise different things. Least-slack minimises maximum lateness, so among orders due
+together it starts the **longest** one first. The KPI here is the *number* of orders
+that miss their truck, and by that measure spending forty minutes rescuing one large
+order while five small ones expire is a bad trade. Least-slack also pushes big orders to
+the front of the queue, where they fill a cart on their own and destroy the batching
+that shorter orders would have shared.
 
 For minimising the count of late jobs the relevant classical result is the
 Moore-Hodgson rule: schedule by due date, and once a job can no longer make its
@@ -40,7 +39,14 @@ from typing import Callable, Sequence
 
 from config import CONFIG, PolicyConfig
 
-__all__ = ["DISPATCH_RULES", "dispatch_fifo", "dispatch_edd", "dispatch_least_slack", "dispatch_risk_aware"]
+__all__ = [
+    "DISPATCH_RULES",
+    "dispatch_fifo",
+    "dispatch_edd",
+    "dispatch_least_slack",
+    "dispatch_triage",
+    "dispatch_risk_aware",
+]
 
 # ``PendingOrder`` is defined in the engine; typing it structurally here keeps
 # the policy layer free of a circular import.

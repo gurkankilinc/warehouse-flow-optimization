@@ -67,14 +67,12 @@ def main() -> None:
     print(context.risk_model.feature_importance().head(6).to_string(index=False))
     print(
         "\n  Read these four columns together -- they disagree, and the\n"
-        "  disagreement is the finding. Pooled AUC rewards separating busy\n"
-        "  periods from quiet ones. Within-decision AUC asks the question a\n"
-        "  dispatcher actually faces: can the model rank the orders competing\n"
-        "  for the next picker right now? The model wins there. But average\n"
-        "  precision and Brier describe the *top* of the ranking and its\n"
-        "  calibration, and there the model loses badly -- which is precisely\n"
-        "  the region an escalation policy consumes. Running the policy\n"
-        "  end-to-end (src.experiments.dispatch_study) is what caught it."
+        "  disagreement is the finding. The classifier beats slack-only on\n"
+        "  pooled AUC, within-decision AUC, and average precision, yet loses\n"
+        "  on calibration (Brier). Furthermore, it is fitted under one dispatch\n"
+        "  policy and then used to change it. Running the policy end-to-end\n"
+        "  (src.experiments.dispatch_study) shows that escalation still hurts\n"
+        "  on-time rate under triage."
     )
 
     REPORTS_DIR.mkdir(parents=True, exist_ok=True)

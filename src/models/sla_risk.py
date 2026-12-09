@@ -12,27 +12,24 @@ that order did in fact miss its promised truck.
 
 How this one turned out
 -----------------------
-It does not help, and the metrics say why only if you read all of them. The
-model beats slack at ranking the orders inside a single decision moment
-(within-decision AUC 0.82 against 0.62) -- which sounds like exactly what a
-dispatcher needs. But its average precision is a third of slack's and its
-Brier score three times worse: it orders the bulk of the queue well while
-being unreliable and over-confident at the very top. An escalation policy
-spends nothing *but* the top, so it promotes the wrong orders and the on-time
-rate falls at every threshold tried.
+It does not help, although the classifier is good offline. On held-out snapshots it
+beats ranking by slack on three of four metrics (pooled AUC 0.891 / 0.824,
+within-decision AUC 0.891 / 0.803, average precision 0.440 / 0.372) and loses on
+calibration (Brier 0.117 / 0.080). Yet using it to escalate orders makes dispatch
+worse: every threshold tried gives more misses than plain triage, and in the
+five-replication comparison the bundle without escalation is ahead by 0.9 points,
+interval [0.2, 1.6].
 
-Two lessons are worth keeping. A single headline metric would have hidden
-this: pooled AUC, within-decision AUC, average precision and calibration point
-in different directions here, and which one matters is decided by how the
-score gets used, not by convention. And no offline metric settled it -- the
-end-to-end simulation did.
+An earlier version of this docstring blamed an unreliable top of the ranking (average
+precision a third of slack's). That was true of an earlier run and is not true of this
+one, so it is not offered as the explanation. What remains is a worse Brier score and a
+structural fact: the model is fitted under one dispatch policy and then used to change
+it, so the distribution it learned shifts the moment it starts acting. Whether either is
+the cause has not been tested.
 
-There is also a structural caveat. The model is trained under one policy and
-then used to change it, so the moment it starts escalating orders the
-distribution it was fitted on shifts underneath it. That is the standard
-feedback-loop problem in operational ML, not an artefact of simulation, and it
-is a further reason to judge the policy on the on-time rate rather than on
-classifier metrics.
+What is established is the weaker claim, and it is the reason policies in this project
+are judged end-to-end on the on-time rate rather than on classifier metrics: a
+classifier that wins the offline ranking metrics did not make the policy better.
 """
 
 from __future__ import annotations
@@ -105,6 +102,8 @@ class SLARiskModel:
             subsample=0.85,
             subsample_freq=1,
             colsample_bytree=0.9,
+            random_state=model_cfg.seed,
+            deterministic=True,
             verbose=-1,
             n_jobs=-1,
         )

@@ -53,7 +53,7 @@ def _expected_orders_per_day(
     day_index = np.arange(len(dates), dtype=float)
     trend = (1.0 + demand_cfg.annual_growth) ** (day_index / 365.0)
 
-    weekday = np.asarray(calibration.weekday_factors, dtype=float)[dates.dayofweek.to_numpy()]
+    weekday = np.asarray(calibration.weekday_factors, dtype=float)[dates.day_of_week.to_numpy()]
     month = np.asarray(calibration.month_factors, dtype=float)[dates.month.to_numpy() - 1]
 
     return demand_cfg.base_orders_per_day * trend * weekday * month

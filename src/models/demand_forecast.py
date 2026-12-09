@@ -88,6 +88,8 @@ class DemandForecaster:
             subsample=0.85,
             subsample_freq=1,
             colsample_bytree=0.85,
+            random_state=self.model_cfg.seed,
+            deterministic=True,
             verbose=-1,
             n_jobs=-1,
         )

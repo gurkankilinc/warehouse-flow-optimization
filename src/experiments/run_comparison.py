@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+from scipy import stats
 
 from config import CONFIG, REPORTS_DIR
 from src.experiments.pipeline import SCENARIOS, build_context, run_scenario, save_context
@@ -86,6 +87,8 @@ def paired_deltas(raw: pd.DataFrame, kpi: str = "on_time_rate") -> pd.DataFrame:
         delta = wide[scenario] - wide["baseline"]
         n = len(delta)
         sem = delta.std(ddof=1) / np.sqrt(n) if n > 1 else 0.0
+        # Use Student's t critical value rather than normal 1.96 because n=5 replications gives df=4.
+        t_crit = float(stats.t.ppf(0.975, df=n - 1)) if n > 1 else 0.0
         rows.append(
             {
                 "scenario": scenario,
@@ -93,8 +96,8 @@ def paired_deltas(raw: pd.DataFrame, kpi: str = "on_time_rate") -> pd.DataFrame:
                 "baseline_mean": wide["baseline"].mean(),
                 "scenario_mean": wide[scenario].mean(),
                 "delta_mean": delta.mean(),
-                "delta_ci95_low": delta.mean() - 1.96 * sem,
-                "delta_ci95_high": delta.mean() + 1.96 * sem,
+                "delta_ci95_low": delta.mean() - t_crit * sem,
+                "delta_ci95_high": delta.mean() + t_crit * sem,
                 "relative_pct": 100.0 * delta.mean() / wide["baseline"].mean(),
             }
         )

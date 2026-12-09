@@ -158,7 +158,7 @@ def build_horizon_features(
 
 def _add_calendar_features(df: pd.DataFrame, origin: pd.Timestamp) -> None:
     dates = df["date"].dt
-    df["day_of_week"] = dates.dayofweek
+    df["day_of_week"] = dates.day_of_week
     df["day_of_month"] = dates.day
     df["month"] = dates.month
     df["week_of_year"] = dates.isocalendar().week.astype(int)

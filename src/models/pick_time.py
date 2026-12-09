@@ -21,21 +21,13 @@ Two baselines, not one:
 Beating either means learning what the formula cannot express -- principally
 that the warehouse is slower when it is crowded.
 
-The result: it does not beat the time study (about -0.4% on MAE), and gains
-roughly 5% on the oracle-constant version. Pick time really is close to linear
-in lines, units and distance, so a flexible model has almost nothing left to
-find. Downstream this matters not at all: swapping the analytic estimate for
-this model leaves the dispatch policy's on-time rate unchanged to four decimal
-places, because the two produce the same *ordering* of the queue even when
-their absolute predictions differ.
-
-Deliberately excluded from the features
----------------------------------------
-``picker_id``. At the moment slack is computed, nobody knows which picker will
-take the tour, so knowing their individual speed would be information from the
-future. Leaving it out costs accuracy and is the correct call: picker skill
-spread, congestion noise and residual variation stay unlearnable, which is why
-the model's R-squared lands short of 1 instead of suspiciously at it.
+The result: it does not beat the time study. Gradient boosting reaches an MAE of
+197.9 s against 194.6 s for the linear fit (1.7% worse) and 202.7 s for the textbook
+formula given the simulator's exact constants (2.4% better). Pick time really is close to
+linear in lines, units and distance, so a flexible model has almost nothing left to find.
+Downstream it does not help either: wiring this model's estimate into the triage rule
+moves misses from 3.37% to 3.42%, and into least-slack from 9.79% to 10.04% -- no better,
+nominally slightly worse.
 """
 
 from __future__ import annotations
@@ -126,6 +118,8 @@ class PickTimeModel:
             subsample=0.85,
             subsample_freq=1,
             colsample_bytree=0.9,
+            random_state=model_cfg.seed,
+            deterministic=True,
             verbose=-1,
             n_jobs=-1,
         )

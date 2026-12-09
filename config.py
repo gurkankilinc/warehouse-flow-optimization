@@ -397,6 +397,7 @@ class ModelConfig:
     # SLA risk classifier decision threshold is tuned on validation data, but
     # this is the fallback if tuning is skipped.
     default_risk_threshold: float = 0.5
+    seed: int = 42
 
 
 # --------------------------------------------------------------------------
@@ -469,7 +470,9 @@ class ExperimentConfig:
         "slotting_only",
         "dispatch_only",
         "routing_only",
+        "loading_only",
         "optimized",
+        "risk_escalation",
     )
 
     stress_tests: tuple[str, ...] = (
