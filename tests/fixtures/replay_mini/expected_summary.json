@@ -1,0 +1,47 @@
+{
+ "n_events": 96,
+ "events_by_type": {
+  "LOADING_STARTED": 2,
+  "ORDER_CREATED": 9,
+  "ORDER_LOADED": 8,
+  "ORDER_MISSED": 2,
+  "ORDER_RELEASED": 9,
+  "ORDER_SHIPPED": 8,
+  "ORDER_STAGED": 9,
+  "TASK_CONFIRMED": 21,
+  "TU_ARRIVED": 2,
+  "TU_DEPARTED": 2,
+  "TU_DOCKED": 2,
+  "WO_FINISHED": 11,
+  "WO_STARTED": 11
+ },
+ "shipped": {
+  "ORD0001": "TRK0001",
+  "ORD0002": "TRK0001",
+  "ORD0003": "TRK0001",
+  "ORD0004": "TRK0001",
+  "ORD0005": "TRK0001",
+  "ORD0006": "TRK0001",
+  "ORD0007": "TRK0002",
+  "ORD0008": "TRK0002"
+ },
+ "missed": [
+  {
+   "cause": "PICKING",
+   "new_tu_id": "TRK0002",
+   "order_id": "ORD0007",
+   "tu_id": "TRK0001"
+  },
+  {
+   "cause": "PICKING",
+   "new_tu_id": null,
+   "order_id": "ORD0009",
+   "tu_id": "TRK0002"
+  }
+ ],
+ "never_shipped": [
+  "ORD0009"
+ ],
+ "pick_tours": 8,
+ "pick_tasks": 18
+}

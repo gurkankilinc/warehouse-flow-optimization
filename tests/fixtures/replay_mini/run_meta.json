@@ -1,0 +1,10 @@
+{
+ "schema_version": 1,
+ "run_id": "replay_mini",
+ "scenario": "fixture",
+ "seed": 7,
+ "synthetic": true,
+ "window_start_s": 0.0,
+ "window_end_s": 28800.0,
+ "n_events": 96
+}
