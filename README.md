@@ -1,8 +1,8 @@
 # Warehouse Flow Optimization
 
-Forecast-driven slotting, deadline-aware dispatch and pick routing for a distribution
-centre — evaluated end-to-end on a discrete-event simulation, against baselines that
-real warehouses actually use.
+Forecast-driven slotting, deadline-aware dispatch, pick routing and truck loading for a
+distribution centre — evaluated end-to-end on a discrete-event simulation, against
+baselines that real warehouses actually use.
 
 *[Türkçe açıklama aşağıda](#türkçe)*
 
@@ -11,20 +11,27 @@ real warehouses actually use.
 ## Results
 
 Six weeks of simulated operation, five replications, measured against a baseline of ABC
-slotting + earliest-due-date dispatch + S-shape routing — what a competent warehouse
-already does.
+slotting + earliest-due-date dispatch + S-shape routing + first-in-first-out loading —
+what a competent warehouse already does.
 
 | | Baseline | Optimised | Change |
 |---|---|---|---|
-| **Orders missing their truck** | 7.00% | **0.56%** | **−92%** |
-| On-time rate | 0.9300 | 0.9944 | +6.4 pp |
-| Walking distance per pick line | 8.46 m | 8.03 m | −5.1% |
-| Mean tardiness | 0.72 h | 0.49 h | −32% |
-| 95th-percentile tardiness | 5.31 h | 0.24 h | −95% |
+| **Orders missing their truck** | 13.68% | **2.42%** | **−82%** |
+| On-time rate | 0.8632 | 0.9758 | +11.3 pp |
+| Walking distance per pick line | 8.16 m | 7.72 m | −5.4% |
+| Mean tardiness | 1.24 h | 0.59 h | −53% |
+| 95th-percentile tardiness | 8.80 h | 0.00 h | fewer than 5% of orders are late at all |
 
-Picker headcount, shift length, truck schedule and demand are identical in both columns.
-The entire difference is which order gets picked next, what it is batched with, where the
-stock sits, and in what sequence the stops are visited.
+Picker headcount, shift length, loading crews, truck schedule and demand are identical in
+both columns. The entire difference is which order gets picked next, what it is batched
+with, where the stock sits, in what sequence the stops are visited, and what the loading
+crew puts on the deck first.
+
+Two things to hold alongside the headline. It is measured at 200 orders/day, a load where
+the baseline is already past its knee: at lighter load the gap is real but smaller (see the
+load sweep below). And the baseline's own five replications range from 71% to 94% on-time
+depending on the congestion and truck-delay draw, while the optimised policy stays between
+96.9% and 97.9%.
 
 ### Where the gain comes from
 
@@ -34,74 +41,135 @@ identical congestion, picker-skill and truck-delay realisation.
 
 | Scenario | On-time Δ | 95% CI | Distance/line Δ | Misses |
 |---|---|---|---|---|
-| Slotting only (forecast × urgency) | +0.005 | [−0.001, +0.010] | −0.6% | 6.54% |
-| Dispatch only (triage) | **+0.064** | [+0.003, +0.125] | +2.4% | **0.62%** |
-| Routing only (savings batching + 2-opt) | +0.011 | [+0.001, +0.021] | **−7.0%** | 5.91% |
-| **All three** | **+0.064** | [+0.004, +0.125] | −5.1% | **0.56%** |
-| *(+ SLA-risk escalation)* | *+0.054* | *[−0.002, +0.110]* | *−5.1%* | *1.61%* |
+| Slotting only (forecast × urgency) | +0.0005 | [−0.0004, +0.0014] | −0.3% | 13.63% |
+| Dispatch only (triage) | **+0.100** | [+0.023, +0.178] | +2.7% | **3.64%** |
+| Routing only (savings batching + 2-opt) | +0.022 | [−0.005, +0.050] | **−7.7%** | 11.44% |
+| Loading only (triage on the deck) | +0.016 | [+0.013, +0.019] | 0.0% | 12.07% |
+| **All four** | **+0.113** | [+0.036, +0.189] | −5.4% | **2.42%** |
+| *(+ SLA-risk escalation in place of plain triage)* | *+0.104* | *[+0.034, +0.173]* | *−5.4%* | *3.33%* |
 
-Three things worth reading off this table:
+Five things worth reading off this table:
 
 **Almost all the deadline benefit is one scheduling rule, and it is not machine learning.**
-Triage alone reaches 0.62% misses against the full bundle's 0.56%. `dispatch_study` ranks
-the rules directly (misses, relative to EDD):
+Triage alone takes misses from 13.68% to 3.64%, and it improved on the baseline in all five
+replications. The interval is wide because the baseline's bad weeks (71% on-time in one
+replication) gain enormously while its good weeks gain little. `dispatch_study` ranks the
+rules directly (two replications, misses, relative to EDD):
 
 | Rule | Misses | vs EDD |
 |---|---|---|
-| FIFO | 9.39% | +390% |
-| **EDD** — the baseline | **1.91%** | — |
-| Least slack | 3.04% | +59% |
-| Least slack + ML pick-time estimate | 3.06% | +60% |
-| **Triage** | **0.26%** | **−86%** |
+| FIFO | 14.92% | +116% |
+| **EDD** — the baseline | **6.90%** | — |
+| Least slack | 9.79% | +42% |
+| Least slack + ML pick-time estimate | 10.04% | +46% |
+| **Triage** | **3.37%** | **−51%** |
+| Triage + ML pick-time estimate | 3.42% | −50% |
 
-EDD is emphatically not a strawman: it is four times better than FIFO. And least slack —
-the natural-looking next step — is a *regression*. It minimises maximum lateness, whereas
-the KPI is the number of orders that miss. Among orders due together it starts the longest
-one first, trading several small saves for one large one, and it pushes big orders to the
-head of the queue where they fill a cart alone and destroy batching. Triage is the online
-form of the Moore-Hodgson rule, which is the classical answer for minimising late *counts*:
-stop letting orders that can no longer make their deadline block the ones that still can.
+Those two replications are the kinder draws, which is why EDD reads 6.9% here and 13.7% in
+the five-replication table; the ordering is the same in both. EDD is not a strawman — it
+is more than twice as good as FIFO. And least slack, the natural-looking next step, is a
+*regression*. It minimises maximum lateness, whereas the KPI is the number of orders that
+miss. Among orders due together it starts the longest one first, trading several small saves
+for one large one, and it pushes big orders to the head of the queue where they fill a cart
+alone and destroy batching. Triage is the online form of the Moore-Hodgson rule, the
+classical answer for minimising late *counts*: stop letting orders that can no longer make
+their deadline block the ones that still can.
 
-**The components trade against each other.** Triage *increases* walking distance by 2.4%,
-because prioritising urgency breaks up batches — orders per tour fall from 5.2 to 3.9.
-Routing hands that back. Neither component's number means much without the other's.
+**Loading order is a small lever with the tightest interval.** Applying the same triage
+idea to the deck — load what can still make its truck first, quickest first — is worth
++1.6 points on its own, and it helped in every replication. It is a modest gain, but the
+one the data is most certain about.
 
-**Slotting is the weakest lever here.** Its distance saving is real but tiny (−0.6%, and
-the interval does exclude zero), while its on-time interval crosses zero — meaning the
-data cannot distinguish it from no effect at all. The honest reading is that against a
-strong ABC baseline, and with a demand forecast only 12% better than a naive rule, there
-is not much left to win by moving stock around.
+**The components trade against each other.** Triage *increases* walking distance by 2.7%,
+because prioritising urgency breaks up batches: orders per tour fall from 6.4 to 4.5.
+Routing hands that back. Neither component's number means much without the other's. Routing
+on its own gives a firm 7.7% saving in walking distance, but its on-time interval crosses
+zero, so no service-level gain can be claimed for it separately.
+
+**Slotting is indistinguishable from no effect.** With a forecast that sees only the past,
+the gain is +0.05 points, interval [−0.04, +0.14]. Earlier runs of this repository reported
++0.5 to +0.8 points for it. That was inflated by a leak, described under *Honest
+evaluation* below.
+
+### The two halves of shipping, measured separately
+
+Every missed truck is attributed to the side that caused it: **picking** (the order was not
+ready when the truck was loaded) or **loading** (it was ready on the staging lanes and the
+crew never got to it). Misses per 100 orders:
+
+| Scenario | Total | Picking-caused | Loading-caused |
+|---|---|---|---|
+| Baseline | 13.68 | 8.99 | 4.69 |
+| Slotting only | 13.63 | 8.90 | 4.73 |
+| Routing only | 11.44 | 7.17 | 4.28 |
+| Loading only | 12.07 | 9.35 | 2.72 |
+| Dispatch only (triage) | 3.64 | 0.70 | 2.94 |
+| **All four** | **2.42** | **0.66** | **1.76** |
+| *(+ SLA-risk escalation)* | *3.33* | *1.40* | *1.93* |
+
+In the baseline two thirds of the misses are picking-caused. Triage removes 92% of those
+(8.99 → 0.70), and then the picture inverts: in the best bundle 1.76 of the remaining 2.42
+misses per 100 orders, **73%, are loading-caused**. That is the ceiling on everything
+above — no amount of picking, batching or routing optimisation recovers a miss that the
+crew caused. Triage also lowers loading-caused misses (4.69 → 2.94) although it never
+touches the crew; why is not isolated here.
+
+One caveat bounds how far this can be pushed. The loading side runs on constants I chose
+(two loading teams, 14 s of set-up per order plus 0.05 s per unit, staging lanes for 300
+orders), set by hand after the first version deadlocked, not measured on a real dock. The
+crew uses 52% of its available window on average, so it is not saturated overall; the
+misses come from the busiest departures, and their distribution has not been analysed.
+"After fixing dispatch, loading dominates what is left" is therefore a result *conditional
+on those constants*. How it moves with crew size has not been swept.
+
+### What joins the two halves: wave release
+
+An order is not released for picking until its truck is within `release_horizon_h` (24 h).
+This is not decoration. Without it pickers run ahead on orders whose truck leaves tomorrow,
+fill the staging lanes, and then block *themselves* out of the work for the vehicle actually
+at the door — the simulation deadlocks outright, every picker queued behind a staging area
+full of stock nobody can load yet. The horizon was swept: at 8 hours service collapses
+because all the work bunches before each departure (53% on-time), and at 36 hours orders sit
+on the lanes for 16 hours, which is using the dock as a warehouse.
 
 ### What did not work
 
-Two of the three models do not earn their place, and both are kept in the repository with
-the evidence rather than quietly dropped.
+Put plainly: at this point none of the three ML components has been shown to improve the
+end-to-end outcome. The demand forecast (ML-1) beats the naive rules one day ahead, but the
+only thing it feeds, slotting, is indistinguishable from no effect. The other two are below.
+They are kept in the repository with the evidence rather than quietly dropped, and the
+result is that the gains reported above come from scheduling and routing logic, not from
+learned models. Whether a forecast that is scored at the slotting horizon would change that
+is an open question (see *Limitations*).
 
-**ML-2, pick-time prediction.** A linear regression fitted to observed tours (MAE 183.1 s)
-matches gradient boosting (183.8 s). Pick time really is close to linear in lines, units
-and distance. Downstream it matters even less: swapping the analytic estimate for the
-model leaves the dispatch policy's on-time rate unchanged to four decimal places, because
-both produce the same *ordering* of the queue.
+**ML-2, pick-time prediction.** A linear regression fitted to observed tours (MAE 194.6 s)
+beats gradient boosting (197.9 s) by 1.7%; boosting does beat the textbook formula handed
+the simulator's exact constants (202.7 s) by 2.4%. Pick time really is close to linear in
+lines, units and distance. Downstream it does not help: swapping the model's estimate into
+triage moves misses from 3.37% to 3.42%, and into least-slack from 9.79% to 10.04%. No
+better, and nominally slightly worse.
 
-**ML-3, SLA-risk escalation.** Adding it on top of the optimised bundle makes things
-worse — 1.61% misses against 0.56% — at every escalation threshold tried, from 0.2 to 0.8
-(`python -m src.experiments.dispatch_study`). The metrics say why, but only if you read
-all of them:
+**ML-3, SLA-risk escalation.** The classifier is good at what it is asked offline:
 
 | | Pooled AUC | Within-decision AUC | Average precision | Brier |
 |---|---|---|---|---|
-| Rank by slack | 0.847 | 0.624 | **0.254** | **0.030** |
-| LightGBM | 0.782 | **0.818** | 0.070 | 0.097 |
+| Rank by slack | 0.824 | 0.803 | 0.372 | **0.080** |
+| LightGBM | **0.891** | **0.891** | **0.440** | 0.117 |
 
-The model is much better at ranking the orders competing inside a single decision — the
-question a dispatcher actually asks. But its average precision is a third of slack's and
-it is badly calibrated, meaning it orders the *bulk* of the queue well while being
-unreliable at the very top. An escalation policy spends nothing but the top, so it
-promotes the wrong orders.
+It wins three of four metrics and loses on calibration. Yet using it to escalate orders
+makes dispatch worse. In `dispatch_study` every threshold tried (0.2 to 0.8) gives 3.63–3.99%
+misses against 3.37% for plain triage, and in the five-replication comparison the bundle
+with escalation misses 3.33% against 2.42% without it: a paired difference of +0.9 points
+in favour of *not* escalating, interval [+0.2, +1.6].
 
-No single offline metric caught this. Pooled AUC and within-decision AUC point in opposite
-directions, and which one matters is decided by how the score is used rather than by
-convention. The end-to-end simulation settled it.
+An earlier version of this README explained the failure by a weak top of the ranking
+(average precision 0.07 against 0.25). That explanation does not survive the re-run: since
+the loading stage and the leakage fix the model's average precision is *higher* than
+slack's. What remains is a worse Brier score and a structural fact: the model was fitted
+under one dispatch policy and is then used to change it. Whether either is the cause has
+not been tested. What is established is the weaker claim — a classifier that wins the
+offline ranking metrics did not make the policy better — which is why policies here are
+judged end-to-end on the on-time rate and not on classifier metrics.
 
 ### Structural finding: when routing optimisation is worth anything
 
@@ -135,52 +203,62 @@ normal conditions — nothing is refitted, which is what a deployed system faces
 
 | Condition | Baseline | Optimised | Δ on-time | 95% CI |
 |---|---|---|---|---|
-| Normal | 0.930 | 0.994 | +0.064 | [+0.004, +0.125] |
-| Demand surge (+40%) | **0.001** | 0.964 | +0.963 | [+0.952, +0.974] |
-| Heavy truck delays (×2.5) | 0.935 | 0.995 | +0.060 | [+0.003, +0.116] |
-| Picker shortage (4 → 3) | **0.023** | 0.959 | +0.936 | [+0.899, +0.973] |
+| Normal | 0.863 | 0.976 | +0.113 | [+0.036, +0.189] |
+| Demand surge (+40%) | **0.000** | 0.939 | +0.939 | [+0.929, +0.949] |
+| Heavy truck delays (×2.5) | 0.383 | 0.898 | +0.515 | [+0.337, +0.693] |
+| Picker shortage (4 → 3) | **0.018** | 0.941 | +0.923 | [+0.893, +0.952] |
 
-All four intervals exclude zero. The two extreme rows are the point of the exercise: under
-a 40% demand surge, or with a quarter of the workforce missing, the baseline does not
-degrade gracefully — it **collapses**, to under 3% on-time with mean tardiness measured in
-days, while the optimised policy holds above 95%.
+All four intervals exclude zero. Under a 40% demand surge or with one picker in four
+missing, the baseline does not degrade gracefully — it **collapses**, to essentially zero
+on-time with mean tardiness of 186 h (about eight days) and 167 h (about seven) respectively, while the
+optimised policy keeps 94%. It is worth being exact about what that means: the optimised
+policy holds up, but it does not hold the 95% line in any of the three stress conditions,
+and under heavy truck delays it falls to 90%.
 
 That is the practical argument for this work. Near capacity, the difference between a good
-scheduling rule and a merely reasonable one is not a few percentage points of service
-level; it is whether the operation still functions when something goes wrong. And nothing
-was retuned for these conditions — the same triage rule that was worth 6 points on a normal
-week is worth 94 on a bad one.
+scheduling rule and a merely reasonable one is not a few points of service level; it is
+whether the operation still functions when something goes wrong. Nothing was retuned for
+these conditions: the same bundle that is worth 11 points on a normal six weeks is worth 92
+to 94 points under a demand surge or a staffing shortage.
 
 ### The number a warehouse manager would ask for
 
-Sweeping the arrival rate makes the same point in the form an operation can actually act
-on. On-time rate, same four pickers throughout:
+Sweeping the arrival rate makes the same point in the form an operation can act on.
+On-time rate, same four pickers throughout:
 
 | Orders/day | Baseline | Optimised |
 |---|---|---|
-| 150 | 1.000 | 0.999 |
-| 175 | 0.999 | 0.999 |
-| 200 | 0.981 | 0.998 |
-| 225 | 0.610 | 0.986 |
-| 250 | 0.487 | 0.986 |
-| 275 | **0.000** | 0.963 |
+| 150 | 0.975 | 0.989 |
+| 175 | 0.957 | 0.983 |
+| 200 | 0.931 | 0.979 |
+| 225 | 0.538 | 0.967 |
+| 250 | 0.399 | 0.966 |
+| 275 | **0.000** | 0.939 |
 
 The baseline falls off a cliff between 200 and 225 orders/day. The optimised policy is
-still above 96% at 275.
+still at 94% at 275.
 
-> **Holding a 95% service level, the baseline caps out at 200 orders/day and the optimised
-> policy reaches 275 — 37% more throughput from the same building and the same headcount.**
+> **Holding a 95% service level, the baseline's highest swept load is 175 orders/day and
+> the optimised policy's is 250 — 43% more throughput from the same building and the same
+> headcount.** The sweep moves in steps of 25, so the true thresholds lie inside those
+> steps and the real figure is somewhere between +25% and +57%.
 
 Read the vertical gap and this is a service-level improvement; read the horizontal gap and
 it is a capacity one. The second framing is the one that has a budget attached.
 
+The gain also scales with load, which the headline alone hides. Misses fall from 2.5% to
+1.1% at 150 orders/day (−55%), from 4.3% to 1.7% at 175 (−60%), and from 6.9% to 2.1% at
+200 (−69%) — then the baseline tips over (46% misses at 225 against 3.3%). The −82% in the
+headline table is the gain at a load where the baseline is already on its knee; it is not
+what you would see at every load.
+
 Two notes so the numbers can be reconciled. The sweep uses two replications per point
-rather than five, so its levels are noisier — the baseline reads 0.981 at 200 orders/day
-here against the 0.930 five-replication mean in the headline table, because the two draws
-it happened to use were kinder than the full five. The ordering is unaffected. And the
-operating point used everywhere else, 200 orders/day, is exactly the baseline's own 95%
-ceiling: the comparison is run at the hardest load the baseline can still claim to handle,
-not at one chosen to flatter the alternative.
+rather than five, and those two (replications 0 and 1) are the kinder draws: the baseline
+reads 0.931 at 200 orders/day here against 0.863 for the five-replication mean in the
+headline table. The ordering is unaffected. And the operating point used everywhere else,
+200 orders/day, sits just beyond the baseline's own 95% ceiling (175 holds it, 200 does
+not): the comparison is made where the baseline is struggling, not at a load where it
+comfortably copes.
 
 ---
 
@@ -192,10 +270,16 @@ Each rectangle is one rack column, coloured by the percentile rank of how often 
 stored there was picked. Raw pick counts follow a Zipf law and flatten a linear scale into
 a single swatch, so the colour is on rank instead.
 
-Two things are worth reading off it. The heat concentrates near the front cross aisle,
-which is what a working slotting policy looks like. And the chilled zone — the shaded band
-on the left, physically the closest storage to the dock — is noticeably *cooler* than the
-ambient aisles beside it. That is the exclusivity constraint biting: only cold SKUs may
+Three things are worth reading off it. The heat concentrates near the front cross aisle,
+which is what a working slotting policy looks like. **The two layouts are almost the same:**
+24.8% of picks fall within 20 m of the dock under both, and the mean walk to the dock is
+28.05 m under ABC against 28.03 m under forecast × urgency. That is the picture behind the
+slotting result in the ablation table — against a good ABC baseline, and with a forecast
+that sees only the past, there is almost nothing to move. (Before the leakage fix this
+dashboard showed 28.1 m against 27.9 m; the baseline did not move and only the
+forecast-dependent side did, which is consistent with the leak accounting for the 0.2 m.) And the chilled zone — the
+shaded band on the left, physically the closest storage to the dock — is mostly *cooler*
+than the ambient aisles beside it. That is the exclusivity constraint biting: only cold SKUs may
 use those slots, they face less competition for them (78% occupancy against 87% ambient),
 and so the single best piece of real estate in the building is spent on moderately popular
 chilled stock. Nothing in the model was told to do that; it fell out of a layout decision.
@@ -302,7 +386,7 @@ came from.
 A SimPy discrete-event model of a mid-size DC: 20 aisles × 24 bays × 2 rack faces ×
 3 levels = 2,880 slots, 2,400 SKUs (about 83% occupancy, so slots are genuinely
 contested), three cross aisles, four outbound trucks a day, four pickers on a 17-hour
-shift.
+shift, two loading teams and staging lanes for 300 orders.
 
 **Deadlines are not invented numbers.** Each order is assigned to a departing truck, and
 
@@ -317,10 +401,11 @@ late against the promise it was given.
 
 ### The operating point is deliberate
 
-The warehouse runs near 85% picker utilisation and misses a few percent of its promises.
-That is chosen, not accidental. Below it every policy scores 100% and the comparison is
-vacuous; above it the queue tips over — the transition is sharp, as queueing systems near
-capacity always are, and `reports/load_curve.csv` traces it. Real warehouses live on
+The warehouse runs at about 82% picker utilisation, and the baseline misses 13.7% of its
+promises on average over five replications (5.8% to 29% depending on the draw). That is
+chosen, not accidental. Well below it the gap between policies is small; above it the
+queue tips over — the transition is sharp, as queueing systems near capacity always are,
+and `reports/load_curve.csv` traces it. Real warehouses live on
 exactly this cliff edge, which is why scheduling them well is worth anything at all.
 
 It is also why the baseline's own results scatter so widely between replications: at this
@@ -351,6 +436,17 @@ look-ahead-free, the test suite perturbs the target on one day and asserts that 
 for that day moves. Another test asserts the simulator's true popularity parameter never
 reaches the model.
 
+This defence has a history worth stating. It originally covered the training features but
+not the forecast that drives slotting, whose rows were read out of a frame built over the
+*whole* history, so day t+50 carried the realised demand of day t+49. Slotting therefore
+looked better than it was (+0.5 to +0.8 points). It was found on review, fixed by freezing
+the history features at the cut-off (`build_horizon_features`), and now has its own tests.
+The scenarios that do not use the forecast reproduce to four decimals across the fix
+(baseline 0.8632, dispatch only 0.9636, routing only 0.8856), which isolates the change to
+the forecast-dependent ones. One consequence remains: the ML-1 backtest measures
+one-day-ahead accuracy (12.4% better than the best naive rule), not the multi-week frozen
+forecast that slotting actually uses, and that forecast has not been scored separately.
+
 **Baselines that are not strawmen.** ABC slotting on trailing demand, earliest-due-date
 dispatch, and S-shape routing are what competent warehouses do. Beating a random layout
 would prove nothing.
@@ -358,7 +454,7 @@ would prove nothing.
 **Common random numbers.** Congestion, picker skill and truck delays are drawn before the
 run from a stream that does not depend on the policy, and every scenario replays the same
 draws. Run-to-run variation in the baseline is large — on-time rate swings between about
-92% and 99% depending only on which congestion and delay realisation a replication drew.
+71% and 94% depending only on which congestion and delay realisation a replication drew.
 Without pairing, that noise would swamp the effect entirely.
 
 ## Repository layout
@@ -388,6 +484,9 @@ python -m venv .venv && .venv/Scripts/activate   # source .venv/bin/activate on 
 pip install -r requirements.txt
 ```
 
+Tested on Python 3.14 (numpy 2.5, pandas 3.1, lightgbm 4.7, simpy 4.1). Running the
+notebooks additionally needs `pip install -r requirements-dev.txt`.
+
 ```bash
 python -m src.calibration.fit_parameters    # download + clean + calibrate (~2 min)
 python -m src.simulation.generate           # build all datasets (~5 s)
@@ -414,7 +513,15 @@ Stated plainly, because a project that lists none has not looked:
   the benefit without the cost would overstate the gain.
 - **Putaway uses its own crew** and does not compete with pickers for labour. Real
   warehouses often share, which would couple inbound and outbound in ways this does not.
-- **One dock area, no zone picking, no wave planning.**
+- **One dock area and no zone picking.** Wave release is a single fixed horizon, not a
+  planned wave schedule.
+- **The loading constants are assumed, not measured.** Two teams, 14 s of set-up per
+  order and 0.05 s per unit were set by hand after the first version deadlocked. The
+  picking/loading split of the misses is conditional on them, and crew size has not
+  been swept.
+- **Forecast accuracy at the slotting horizon is not scored.** The ML-1 backtest is
+  one-day-ahead; the frozen, multi-week forecast that slotting consumes is not compared
+  against naive rules.
 - **Cross aisles cost no storage.** The middle cross aisle gives the picker the travel
   shortcut a real corridor would, without consuming the bays it would physically occupy.
   Since the routing gain is measured against an S-shape baseline *in the same layout*, the
@@ -425,7 +532,9 @@ Stated plainly, because a project that lists none has not looked:
 
 ## Future work
 
-Multi-block layouts with zone picking; replenishment as a first-class decision;
+A sweep of loading-crew capacity, to see how robust the picking/loading split is; scoring
+the frozen slotting forecast against naive rules; multi-block layouts with zone picking;
+replenishment as a first-class decision;
 relocation-aware rolling re-slotting; and — with the caveats above understood — comparing
 the triage rule against a learned dispatch policy, where the honest baseline is now a
 genuinely strong one.
@@ -439,91 +548,162 @@ genuinely strong one.
 ### Sonuçlar
 
 Altı haftalık simüle operasyon, beş replikasyon. Karşılaştırma tabanı: ABC yerleştirme +
-EDD sevkiyat + S-shape rota — yani yetkin bir deponun zaten yaptığı şey.
+EDD sevkiyat + S-shape rota + ilk gelen ilk yüklenir (FIFO) yükleme — yani yetkin bir
+deponun zaten yaptığı şey.
 
 | | Baseline | Optimize | Değişim |
 |---|---|---|---|
-| **Kamyonunu kaçıran sipariş** | %7,00 | **%0,56** | **−%92** |
-| Zamanında sevk oranı | 0,9300 | 0,9944 | +6,4 puan |
-| Toplama satırı başına yürüme | 8,46 m | 8,03 m | −%5,1 |
-| Ortalama gecikme | 0,72 sa | 0,49 sa | −%32 |
-| p95 gecikme | 5,31 sa | 0,24 sa | −%95 |
+| **Kamyonunu kaçıran sipariş** | %13,68 | **%2,42** | **−%82** |
+| Zamanında sevk oranı | 0,8632 | 0,9758 | +11,3 puan |
+| Toplama satırı başına yürüme | 8,16 m | 7,72 m | −%5,4 |
+| Ortalama gecikme | 1,24 sa | 0,59 sa | −%53 |
+| p95 gecikme | 8,80 sa | 0,00 sa | siparişlerin %5'inden azı hiç geç kalıyor |
 
-Toplayıcı sayısı, vardiya, tır programı ve talep iki sütunda da **aynı**. Bütün fark;
-hangi siparişin sıradaki olduğu, neyle gruplandığı, stoğun nerede durduğu ve durakların
-hangi sırayla gezildiği.
+Toplayıcı sayısı, vardiya, yükleme ekipleri, tır programı ve talep iki sütunda da **aynı**.
+Bütün fark; hangi siparişin sıradaki olduğu, neyle gruplandığı, stoğun nerede durduğu,
+durakların hangi sırayla gezildiği ve yükleme ekibinin araca önce neyi koyduğu.
+
+Manşetle birlikte akılda tutulması gereken iki şey var. Ölçüm günde 200 siparişte yapıldı;
+baseline'ın zaten dizlerinin büküldüğü bir yük. Daha hafif yükte fark gerçek ama daha küçük
+(aşağıdaki yük taramasına bakın). Ayrıca baseline'ın kendi beş replikasyonu, tıkanıklık ve
+tır gecikmesi çekilişine göre %71 ile %94 arasında değişiyor; optimize politika ise %96,9 ile
+%97,9 arasında kalıyor.
 
 ### Kazanç nereden geliyor
 
 | Senaryo | Zamanında Δ | %95 GA | Mesafe/satır Δ | Kaçırma |
 |---|---|---|---|---|
-| Sadece yerleştirme | +0,005 | [−0,001, +0,010] | −%0,6 | %6,54 |
-| Sadece sevkiyat (triage) | **+0,064** | [+0,003, +0,125] | +%2,4 | **%0,62** |
-| Sadece rota | +0,011 | [+0,001, +0,021] | **−%7,0** | %5,91 |
-| **Üçü birlikte** | **+0,064** | [+0,004, +0,125] | −%5,1 | **%0,56** |
-| *(+ SLA risk eskalasyonu)* | *+0,054* | *[−0,002, +0,110]* | *−%5,1* | *%1,61* |
+| Sadece yerleştirme (tahmin × aciliyet) | +0,0005 | [−0,0004, +0,0014] | −%0,3 | %13,63 |
+| Sadece sevkiyat (triage) | **+0,100** | [+0,023, +0,178] | +%2,7 | **%3,64** |
+| Sadece rota (tasarruf gruplama + 2-opt) | +0,022 | [−0,005, +0,050] | **−%7,7** | %11,44 |
+| Sadece yükleme (araçta triage) | +0,016 | [+0,013, +0,019] | %0,0 | %12,07 |
+| **Dördü birlikte** | **+0,113** | [+0,036, +0,189] | −%5,4 | **%2,42** |
+| *(+ düz triage yerine SLA risk eskalasyonu)* | *+0,104* | *[+0,034, +0,173]* | *−%5,4* | *%3,33* |
 
-Bu tablodan okunacak üç şey var:
+Bu tablodan okunacak beş şey var:
 
 **Teslim süresi kazancının neredeyse tamamı tek bir çizelgeleme kuralından geliyor ve o
-kural makine öğrenmesi değil.** Triage tek başına kaçırmayı %7,00'den %0,62'ye indiriyor.
-`dispatch_study` kuralları doğrudan sıralıyor (EDD tabanına göre kaçırma):
+kural makine öğrenmesi değil.** Triage tek başına kaçırmayı %13,68'den %3,64'e indiriyor ve
+beş replikasyonun beşinde de baseline'ı geçiyor. Aralığın geniş olmasının sebebi şu:
+baseline'ın kötü haftaları (bir replikasyonda %71) çok kazanıyor, iyi haftaları az.
+`dispatch_study` kuralları doğrudan sıralıyor (iki replikasyon, kaçırma, EDD'ye göre):
 
 | Kural | Kaçırma | EDD'ye göre |
 |---|---|---|
-| FIFO | %9,39 | +%390 |
-| **EDD** — baseline | **%1,91** | — |
-| Least slack | %3,04 | +%59 |
-| Least slack + ML süre tahmini | %3,06 | +%60 |
-| **Triage** | **%0,26** | **−%86** |
+| FIFO | %14,92 | +%116 |
+| **EDD** — baseline | **%6,90** | — |
+| Least slack | %9,79 | +%42 |
+| Least slack + ML süre tahmini | %10,04 | +%46 |
+| **Triage** | **%3,37** | **−%51** |
+| Triage + ML süre tahmini | %3,42 | −%50 |
 
-EDD kesinlikle bir korkuluk değil: FIFO'dan dört kat iyi. Ve doğal görünen bir sonraki
-adım olan least-slack bir **gerileme**. Sebebi şu: least-slack *maksimum gecikmeyi*
-azaltır, oysa KPI geç kalan sipariş **sayısı**. Aynı anda teslim edilecek işler arasında en
-uzun olanı öne alır — birkaç küçük kurtarışı bir büyüğüne feda eder — ve büyük siparişleri
-kuyruğun başına taşıyarak arabayı tek başına doldurup gruplamayı bozar. Triage ise geç iş
-sayısını azaltmanın klasik cevabı olan Moore-Hodgson kuralının çevrimiçi biçimi: artık
-teslim süresini tutturamayacak siparişlerin, hâlâ tutturabilecek olanları engellemesine
-izin verme.
+Bu iki replikasyon daha kolay çekilişler; EDD'nin burada %6,9, beş replikasyonluk tabloda
+%13,7 okunmasının sebebi bu. Sıralama ikisinde de aynı. EDD bir korkuluk değil: FIFO'dan iki
+kattan fazla iyi. Doğal görünen bir sonraki adım olan least-slack ise bir **gerileme**.
+Sebebi şu: least-slack *maksimum gecikmeyi* azaltır, oysa KPI geç kalan sipariş **sayısı**.
+Aynı anda teslim edilecek işler arasında en uzun olanı öne alır — birkaç küçük kurtarışı bir
+büyüğüne feda eder — ve büyük siparişleri kuyruğun başına taşıyarak arabayı tek başına
+doldurup gruplamayı bozar. Triage ise geç iş *sayısını* azaltmanın klasik cevabı olan
+Moore-Hodgson kuralının çevrimiçi biçimi: artık teslim süresini tutturamayacak siparişlerin,
+hâlâ tutturabilecek olanları engellemesine izin verme.
 
-**Bileşenler birbiriyle takas ilişkisinde.** Triage yürüme mesafesini %2,4 *artırıyor*,
-çünkü aciliyeti önceliklendirmek grupları bozuyor (tur başına sipariş 5,2'den 3,9'a
-iniyor). Rota optimizasyonu bunu geri veriyor. Hiçbir bileşenin sayısı diğeri olmadan tek
-başına anlamlı değil.
+**Yükleme sırası küçük bir kaldıraç, ama aralığı en dar olanı.** Aynı triage fikrini araca
+uygulamak — hâlâ kamyonunu yakalayabilecek olanı önce, içinde de en hızlı yüklenebileni
+önce yüklemek — tek başına +1,6 puan değerinde ve her replikasyonda işe yaradı. Mütevazı
+bir kazanç, ama verinin en emin olduğu kazanç.
 
-**En zayıf kaldıraç yerleştirme.** Mesafe kazancı gerçek ama çok küçük (−%0,6; bu aralık
-sıfırı kesmiyor), buna karşılık zamanında sevk aralığı sıfırı kesiyor — yani veri, bunu
-"hiç etki yok"tan ayırt edemiyor. Dürüst okuma şu: güçlü bir ABC tabanına karşı ve naif
-kurallardan yalnızca %12 iyi bir talep tahminiyle, stoğu yeniden konumlandırarak
-kazanılacak fazla bir şey kalmıyor.
+**Bileşenler birbiriyle takas ilişkisinde.** Triage yürüme mesafesini %2,7 *artırıyor*,
+çünkü aciliyeti önceliklendirmek grupları bozuyor: tur başına sipariş 6,4'ten 4,5'e iniyor.
+Rota optimizasyonu bunu geri veriyor. Hiçbir bileşenin sayısı diğeri olmadan tek başına
+anlamlı değil. Rota tek başına yürüme mesafesinde sağlam bir %7,7 tasarruf sağlıyor, ama
+zamanında sevk aralığı sıfırı kesiyor; dolayısıyla ona tek başına bir servis seviyesi
+kazancı atfedilemez.
+
+**Yerleştirme, hiç etki yokluğundan ayırt edilemiyor.** Yalnızca geçmişi gören bir tahminle
+kazanç +0,05 puan, aralık [−0,04, +0,14]. Bu reponun önceki koşuları bunun için +0,5 ile
++0,8 puan raporluyordu. Bu rakam bir sızıntıyla şişmişti; aşağıda *Dürüst değerlendirme*
+altında anlatılıyor.
+
+### Sevkiyatın iki yarısı ayrı ayrı ölçülüyor
+
+Kaçırılan her kamyon, sebep olan tarafa yazılıyor: **toplama** (kamyon yüklendiğinde sipariş
+hazır değildi) ya da **yükleme** (hazırlama alanında hazırdı ve ekip ona sıra getiremedi).
+100 siparişte kaçırma:
+
+| Senaryo | Toplam | Toplama kaynaklı | Yükleme kaynaklı |
+|---|---|---|---|
+| Baseline | 13,68 | 8,99 | 4,69 |
+| Sadece yerleştirme | 13,63 | 8,90 | 4,73 |
+| Sadece rota | 11,44 | 7,17 | 4,28 |
+| Sadece yükleme | 12,07 | 9,35 | 2,72 |
+| Sadece sevkiyat (triage) | 3,64 | 0,70 | 2,94 |
+| **Dördü birlikte** | **2,42** | **0,66** | **1,76** |
+| *(+ SLA risk eskalasyonu)* | *3,33* | *1,40* | *1,93* |
+
+Baseline'da kaçırmaların üçte ikisi toplama kaynaklı. Triage bunların %92'sini ortadan
+kaldırıyor (8,99 → 0,70) ve sonra tablo tersine dönüyor: en iyi pakette kalan 100'de 2,42
+kaçırmanın 1,76'sı, yani **%73'ü yükleme kaynaklı**. Yukarıdaki her şeyin tavanı bu:
+ekibin yol açtığı bir kaçırmayı hiçbir toplama, gruplama veya rota optimizasyonu geri
+kazanamaz. Triage ekibe hiç dokunmadığı hâlde yükleme kaynaklı kaçırmaları da azaltıyor
+(4,69 → 2,94); nedeni burada ayrıştırılmadı.
+
+Bunun ne kadar ileri taşınabileceğini bir uyarı sınırlıyor. Yükleme tarafı benim seçtiğim
+sabitlerle çalışıyor (iki yükleme ekibi, sipariş başına 14 sn hazırlık ve birim başına
+0,05 sn, 300 siparişlik hazırlama şeritleri). Bunları ilk sürüm kilitlenince elle ayarladım;
+gerçek bir rampadan ölçülmüş değiller. Ekip, mevcut pencerenin ortalama %52'sini kullanıyor;
+yani genel olarak doymuş değil. Kaçırmalar en yoğun kalkışlardan geliyor ve bunların
+dağılımı analiz edilmedi. "Sevkiyat düzelince geriye kalanda yükleme baskın" sonucu bu yüzden
+*bu sabitlere bağlı* bir sonuç. Ekip büyüklüğüne göre nasıl değiştiği taranmadı.
+
+### İki yarıyı birbirine bağlayan kural: dalga bırakma
+
+Bir sipariş, kamyonu `release_horizon_h` (24 sa) saatten yakın olana kadar toplamaya
+açılmaz. Bu süs değil: bu kural olmadan toplayıcılar yarın kalkacak kamyonun işini önden
+toplar, hazırlama alanını doldurur ve **kendilerini** kapıdaki araca ait işten kilitler —
+simülasyon tamamen kilitleniyor, her toplayıcı henüz yüklenemeyecek malla dolu bir alanın
+arkasında kuyruğa giriyor. Pencere taranarak seçildi: 8 saatte iş teslim anına sıkışıp
+servis çöküyor (%53 zamanında), 36 saatte ise siparişler alanda 16 saat bekliyor ki bu da
+dock'u depo olarak kullanmak demek.
 
 ### İşe yaramayanlar
 
-Üç modelden ikisi yerini hak etmiyor, ve ikisi de kanıtıyla birlikte repoda duruyor.
+Açıkça söylemek gerekirse: şu an üç ML bileşeninin hiçbiri uçtan uca sonucu iyileştirdiği
+gösterilmiş değil. Talep tahmini (ML-1) bir-gün-ilerisi doğrulukta naif kuralları geçiyor,
+ama beslediği tek şey olan yerleştirme etki yokluğundan ayırt edilemiyor. Diğer ikisi
+aşağıda. Sessizce düşürülmek yerine kanıtlarıyla repoda duruyorlar ve sonuç şu: yukarıda
+raporlanan kazançlar öğrenilmiş modellerden değil, çizelgeleme ve rota mantığından geliyor.
+Yerleştirme ufkunda puanlanan bir tahminin bunu değiştirip değiştirmeyeceği açık bir soru
+(bkz. *Sınırlar*).
 
-**ML-2 (toplama süresi):** Gözlenen turlara uydurulmuş doğrusal regresyon (MAE 183,1 sn)
-gradient boosting'e (183,8 sn) eşit. Toplama süresi gerçekten satır, adet ve mesafede
-neredeyse doğrusal. Aşağı akışta hiç fark etmiyor: analitik tahmini modelle değiştirmek
-sevkiyat politikasının zamanında sevk oranını **dört ondalık basamağa kadar** değiştirmiyor,
-çünkü ikisi de kuyruğu aynı sırayla diziyor.
+**ML-2 (toplama süresi):** Gözlenen turlara uydurulmuş doğrusal regresyon (MAE 194,6 sn)
+gradient boosting'i (197,9 sn) %1,7 farkla geçiyor; boosting ise simülatörün tam sabitlerini
+almış ders kitabı formülünü (202,7 sn) %2,4 farkla geçiyor. Toplama süresi gerçekten satır,
+adet ve mesafede neredeyse doğrusal. Aşağı akışta işe yaramıyor: modelin tahminini triage'a
+takmak kaçırmayı %3,37'den %3,42'ye, least-slack'e takmak %9,79'dan %10,04'e çıkarıyor.
+Daha iyi değil, nominal olarak biraz daha kötü.
 
-**ML-3 (SLA risk eskalasyonu):** Optimize pakete eklendiğinde sonucu **kötüleştiriyor** —
-kaçırma %0,56 yerine %1,61 — ve bu denenen bütün eskalasyon eşiklerinde (0,2–0,8) geçerli.
-Metrikler nedenini söylüyor, ama ancak hepsi birlikte okunursa:
+**ML-3 (SLA risk eskalasyonu):** Sınıflandırıcı çevrimdışı istenen şeyde iyi:
 
 | | Havuzlanmış AUC | Karar-içi AUC | Average precision | Brier |
 |---|---|---|---|---|
-| Slack ile sıralama | 0,847 | 0,624 | **0,254** | **0,030** |
-| LightGBM | 0,782 | **0,818** | 0,070 | 0,097 |
+| Slack ile sıralama | 0,824 | 0,803 | 0,372 | **0,080** |
+| LightGBM | **0,891** | **0,891** | **0,440** | 0,117 |
 
-Model, tek bir karar anında yarışan siparişleri sıralamada belirgin biçimde daha iyi — ki
-bir sevkiyatçının sorduğu soru tam da budur. Ama average precision'ı slack'in üçte biri ve
-kalibrasyonu kötü: kuyruğun *gövdesini* iyi sıralarken **tepesinde** güvenilmez. Eskalasyon
-politikası ise tepeden başka hiçbir şey harcamaz, dolayısıyla yanlış siparişleri öne alıyor.
+Dört metriğin üçünü kazanıyor, kalibrasyonda kaybediyor. Yine de siparişleri eskale etmek
+için kullanmak sevkiyatı kötüleştiriyor. `dispatch_study`'de denenen her eşik (0,2–0,8)
+düz triage'ın %3,37'sine karşı %3,63–3,99 kaçırma veriyor; beş replikasyonluk
+karşılaştırmada eskalasyonlu paket %3,33, eskalasyonsuz paket %2,42 kaçırıyor: eskalasyon
+*yapmamak* lehine eşleştirilmiş +0,9 puan fark, aralık [+0,2, +1,6].
 
-Bunu hiçbir çevrimdışı metrik tek başına yakalayamadı; iki AUC birbirinin tersini söylüyor.
-Hangisinin önemli olduğuna gelenek değil, skorun nasıl kullanıldığı karar veriyor. Meseleyi
-uçtan uca simülasyon çözdü.
+Bu README'nin önceki sürümü başarısızlığı sıralamanın zayıf tepesiyle açıklıyordu (average
+precision 0,07'ye karşı 0,25). Bu açıklama yeniden koşuyu atlatamıyor: yükleme aşaması ve
+sızıntı düzeltmesinden sonra modelin average precision'ı slack'inkinden *yüksek*. Geriye
+kalan, daha kötü bir Brier skoru ve yapısal bir gerçek: model tek bir sevkiyat politikası
+altında eğitildi ve sonra o politikayı değiştirmek için kullanılıyor. İkisinden birinin
+sebep olup olmadığı test edilmedi. Kanıtlanmış olan daha zayıf iddia: çevrimdışı sıralama
+metriklerini kazanan bir sınıflandırıcı politikayı daha iyi yapmadı; politikaların burada
+sınıflandırıcı metrikleriyle değil, uçtan uca zamanında sevk oranıyla yargılanmasının
+sebebi de bu.
 
 ### Yapısal bulgu: rota optimizasyonu ne zaman değerli
 
@@ -558,21 +738,23 @@ budur.
 
 | Koşul | Baseline | Optimize | Δ zamanında | %95 GA |
 |---|---|---|---|---|
-| Normal | 0,930 | 0,994 | +0,064 | [+0,004, +0,125] |
-| Talep patlaması (+%40) | **0,001** | 0,964 | +0,963 | [+0,952, +0,974] |
-| Ağır tır gecikmesi (×2,5) | 0,935 | 0,995 | +0,060 | [+0,003, +0,116] |
-| Personel eksikliği (4 → 3) | **0,023** | 0,959 | +0,936 | [+0,899, +0,973] |
+| Normal | 0,863 | 0,976 | +0,113 | [+0,036, +0,189] |
+| Talep patlaması (+%40) | **0,000** | 0,939 | +0,939 | [+0,929, +0,949] |
+| Ağır tır gecikmesi (×2,5) | 0,383 | 0,898 | +0,515 | [+0,337, +0,693] |
+| Personel eksikliği (4 → 3) | **0,018** | 0,941 | +0,923 | [+0,893, +0,952] |
 
-Dört aralığın dördü de sıfırı dışarıda bırakıyor. İki uç satır bu testin asıl amacını
-gösteriyor: talep %40 arttığında ya da iş gücünün dörtte biri eksildiğinde baseline
-kademeli bozulmuyor, **çöküyor** — zamanında sevk %3'ün altına iniyor ve ortalama gecikme
-günlerle ölçülüyor — optimize politika ise %95'in üzerinde tutunuyor.
+Dört aralığın dördü de sıfırı dışarıda bırakıyor. Talep %40 arttığında ya da toplayıcıların
+dörtte biri eksildiğinde baseline kademeli bozulmuyor, **çöküyor** — zamanında sevk fiilen
+sıfıra iniyor, ortalama gecikme sırasıyla 186 sa (yaklaşık sekiz gün) ve 167 sa (yaklaşık
+yedi gün) — optimize politika ise %94'ü koruyor. Bunun tam olarak ne demek olduğunu
+söylemekte fayda var: optimize politika ayakta kalıyor, ama üç stres koşulunun hiçbirinde
+%95 çizgisini tutamıyor ve ağır tır gecikmesinde %90'a düşüyor.
 
 Bu çalışmanın pratik gerekçesi budur. Kapasiteye yakın çalışırken iyi bir çizelgeleme
 kuralıyla makul bir kural arasındaki fark birkaç puanlık servis seviyesi değil, bir şeyler
-ters gittiğinde operasyonun ayakta kalıp kalmadığıdır. Üstelik bu koşullar için hiçbir şey
-yeniden ayarlanmadı: normal bir haftada 6 puan değerinde olan aynı triage kuralı, kötü bir
-haftada 94 puan değerinde.
+ters gittiğinde operasyonun ayakta kalıp kalmadığıdır. Bu koşullar için hiçbir şey yeniden
+ayarlanmadı: normal bir altı haftada 11 puan değerinde olan aynı paket, talep patlamasında
+ya da personel eksikliğinde 92 ile 94 puan değerinde.
 
 ### Bir depo müdürünün soracağı sayı
 
@@ -581,29 +763,35 @@ gösteriyor. Zamanında sevk oranı, boyunca aynı dört toplayıcı:
 
 | Sipariş/gün | Baseline | Optimize |
 |---|---|---|
-| 150 | 1,000 | 0,999 |
-| 175 | 0,999 | 0,999 |
-| 200 | 0,981 | 0,998 |
-| 225 | 0,610 | 0,986 |
-| 250 | 0,487 | 0,986 |
-| 275 | **0,000** | 0,963 |
+| 150 | 0,975 | 0,989 |
+| 175 | 0,957 | 0,983 |
+| 200 | 0,931 | 0,979 |
+| 225 | 0,538 | 0,967 |
+| 250 | 0,399 | 0,966 |
+| 275 | **0,000** | 0,939 |
 
 Baseline günde 200 ile 225 sipariş arasında uçurumdan düşüyor. Optimize politika 275'te
-hâlâ %96'nın üzerinde.
+hâlâ %94'te.
 
-> **%95 servis seviyesini koruyarak baseline günde 200 siparişte tıkanıyor, optimize
-> politika 275'e ulaşıyor — aynı binadan ve aynı personelden %37 daha fazla kapasite.**
+> **%95 servis seviyesini koruyarak baseline'ın taranan en yüksek yükü günde 175 sipariş,
+> optimize politikanınki 250 — aynı binadan ve aynı personelden %43 daha fazla
+> kapasite.** Tarama 25'lik adımlarla ilerliyor; gerçek eşikler bu adımların içinde
+> kalıyor, dolayısıyla gerçek rakam +%25 ile +%57 arasında bir yerde.
 
-Tablodaki dikey farkı okursanız bu bir servis seviyesi iyileştirmesi; yatay farkı
-okursanız bir kapasite iyileştirmesi. Bütçesi olan çerçeve ikincisidir.
+Dikey farkı okursanız bu bir servis seviyesi iyileştirmesi; yatay farkı okursanız bir
+kapasite iyileştirmesi. Bütçesi olan çerçeve ikincisidir.
+
+Kazanç yükle birlikte büyüyor ve manşet bunu gizliyor. Kaçırma günde 150 siparişte %2,5'ten
+%1,1'e (−%55), 175'te %4,3'ten %1,7'ye (−%60), 200'de %6,9'dan %2,1'e (−%69) iniyor; sonra
+baseline devriliyor (225'te %46 kaçırmaya karşı %3,3). Manşet tablodaki −%82, baseline'ın
+zaten dizlerinin büküldüğü bir yükteki kazanç; her yükte göreceğiniz bir şey değil.
 
 Sayıların birbiriyle uyuşması için iki not. Tarama nokta başına beş yerine iki replikasyon
-kullanıyor, dolayısıyla seviyeleri daha gürültülü: burada baseline 200 sipariş/günde 0,981
-okunuyor, manşet tablodaki beş replikasyonluk ortalama ise 0,930 — çünkü taramanın denk
-geldiği iki çekiliş, beşin tamamından daha iyimserdi. Sıralama bundan etkilenmiyor. İkincisi,
-diğer her yerde kullanılan çalışma noktası olan günde 200 sipariş, tam olarak baseline'ın
-kendi %95 tavanı: karşılaştırma, baseline'ın hâlâ başa çıkabildiğini iddia edebileceği en
-zor yükte yapılıyor, alternatifi parlatacak biçimde seçilmiş bir noktada değil.
+kullanıyor ve bu ikisi (0 ve 1) daha kolay çekilişler: burada baseline 200 sipariş/günde
+0,931 okunuyor, manşet tablodaki beş replikasyonluk ortalama ise 0,863. Sıralama bundan
+etkilenmiyor. İkincisi, diğer her yerde kullanılan çalışma noktası olan günde 200 sipariş,
+baseline'ın kendi %95 tavanının hemen ötesinde (175 tutuyor, 200 tutmuyor): karşılaştırma,
+baseline'ın rahatça başa çıktığı bir yükte değil, zorlandığı bir yükte yapılıyor.
 
 ### Problem: sevkiyat tek bir iş değil, iki ayrı problem
 
@@ -677,7 +865,8 @@ olduğu türden bir olay.
 ### Simülasyon
 
 SimPy ile kesikli olay simülasyonu: 20 koridor × 24 göz × 3 kat = 2.880 slot, 2.400 SKU,
-üç çapraz koridor, günde dört çıkış tırı, 17 saatlik vardiyada dört toplayıcı.
+üç çapraz koridor, günde dört çıkış tırı, 17 saatlik vardiyada dört toplayıcı, iki yükleme ekibi ve
+300 siparişlik hazırlama şeritleri.
 
 **Teslim süreleri uydurma sayılar değil**, tır programından türetiliyor:
 `son an = planlanan kalkış − hazırlık tamponu`. Tırlar sağa çarpık bir dağılımla erken,
@@ -685,10 +874,11 @@ zamanında veya geç geliyor ve sınırlı sayıda kapı için kuyruğa giriyor.
 siparişlerini rahatlatıyor, erken gelen sıkıştırıyor; kamyonunu kaçıran sipariş bir sonraki
 sefere kayıyor ve **kendisine verilen söze göre** geç sayılıyor.
 
-**Çalışma noktası bilinçli seçildi:** yaklaşık %85 toplayıcı doluluğu ve birkaç yüzde
-sözün kaçırılması. Bunun altında her politika %100 alır ve karşılaştırma anlamsızlaşır;
-hemen üstünde kuyruk çöker (günde 225 siparişte zamanında sevk %28'e iner). Gerçek depolar
-tam bu uçurumun kenarında çalışır — çizelgelemenin değerli olmasının sebebi de budur.
+**Çalışma noktası bilinçli seçildi:** yaklaşık %82 toplayıcı doluluğu; baseline beş
+replikasyon ortalamasında sözlerin %13,7'sini kaçırıyor (çekilişe göre %5,8 ile %29
+arası). Bunun çok altında politikalar arasındaki fark küçük; hemen üstünde kuyruk çöküyor
+(günde 225 siparişte baseline'ın kaçırması %46'ya çıkıyor). Gerçek depolar tam bu
+uçurumun kenarında çalışır — çizelgelemenin değerli olmasının sebebi de budur.
 
 **İki KPI ayrı tutuluyor.** `on_time`, siparişin *söz verilen kamyona* yetişip yetişmediği
 — deponun kontrol ettiği kısım. `tardiness` ise vaat edilen kalkış saatine göre gecikme,
@@ -705,12 +895,23 @@ doğrulayan bir kehanete dönüşmesidir. Beş savunma:
 - **Gizli faktörler** — anlık tıkanıklık, toplayıcıya özgü hız ve artık gürültü hiçbir
   zaman model özniteliği olarak verilmiyor. İndirgenemez hata tasarımla korunuyor.
 - **Mekanik sızıntı testi** — kodun doğruluğuna güvenmek yerine, bir günün hedef değeri
-  bozuluyor ve o güne ait hiçbir özniteliğin değişmediği doğrulanıyor.
+  bozuluyor ve o güne ait hiçbir özniteliğin değişmediği doğrulanıyor. Bu savunmanın
+  anlatmaya değer bir geçmişi var: başta eğitim özniteliklerini kapsıyordu ama yerleştirmeyi
+  süren tahmini değil; o tahminin satırları *bütün* geçmişten kurulmuş bir tablodan
+  okunuyordu, yani t+50. gün, t+49. günün gerçekleşmiş talebini taşıyordu. Yerleştirme bu
+  yüzden olduğundan iyi görünüyordu (+0,5 ile +0,8 puan). İncelemede bulundu, geçmiş
+  öznitelikleri kesim anında dondurarak düzeltildi (`build_horizon_features`) ve artık
+  kendi testleri var. Tahmini kullanmayan senaryolar düzeltme boyunca dört ondalığa kadar
+  aynı çıkıyor (baseline 0,8632, sadece sevkiyat 0,9636, sadece rota 0,8856); bu da
+  değişikliği tahmine bağlı senaryolara izole ediyor. Bir sonuç kalıyor: ML-1 geriye dönük
+  testi bir-gün-ilerisi doğruluğu ölçüyor (en iyi naif kuraldan %12,4 iyi), yerleştirmenin
+  gerçekten kullandığı çok haftalık dondurulmuş tahmini değil, ve o tahmin ayrıca
+  puanlanmadı.
 - **Korkuluk olmayan baseline** — ABC yerleştirme, EDD sevkiyat ve S-shape rota, yetkin
   depoların gerçekten kullandığı yöntemler. Rastgele bir yerleşimi yenmek hiçbir şey
   kanıtlamaz.
 - **Ortak rastgele sayılar** — bütün senaryolar aynı tıkanıklık, beceri ve tır gecikmesi
-  gerçekleşmesini görüyor. Baseline'ın koşudan koşuya oynaklığı büyük (%92–%99); eşleştirme
+  gerçekleşmesini görüyor. Baseline'ın koşudan koşuya oynaklığı büyük (%71–%94); eşleştirme
   olmasa bu gürültü etkiyi tamamen yutardı.
 
 ### Sınırlar
@@ -719,7 +920,14 @@ doğrulayan bir kehanete dönüşmesidir. Beş savunma:
 - Yerleştirme bir kez karar veriliyor; yuvarlanan yeniden yerleştirme, stok taşımanın
   götürdüğü toplayıcı zamanını da modellemeyi gerektirirdi.
 - Mal kabul kendi ekibiyle çalışıyor, toplayıcılarla iş gücü için yarışmıyor.
-- Tek dock alanı; bölge toplama ve dalga planlaması yok.
+- Tek dock alanı ve bölge toplama yok; dalga bırakma planlı bir dalga çizelgesi değil, tek
+  bir sabit ufuk.
+- Yükleme sabitleri varsayım, ölçüm değil. İki ekip, sipariş başına 14 sn hazırlık ve
+  birim başına 0,05 sn, ilk sürüm kilitlendikten sonra elle ayarlandı. Kaçırmaların
+  toplama/yükleme dağılımı bunlara bağlı ve ekip büyüklüğü taranmadı.
+- Yerleştirme ufkundaki tahmin doğruluğu puanlanmıyor. ML-1 testi bir-gün-ilerisi;
+  yerleştirmenin tükettiği dondurulmuş çok haftalık tahmin naif kurallarla
+  karşılaştırılmadı.
 - Çapraz koridorlar depolama alanından yemiyor: orta çapraz koridor, gerçek bir koridorun
   sağlayacağı kestirmeyi veriyor ama fiziksel olarak işgal edeceği raf gözlerini
   tüketmiyor. Rota kazancı *aynı yerleşimdeki* S-shape tabanına karşı ölçüldüğü için
