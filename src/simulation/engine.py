@@ -48,6 +48,8 @@ from config import (
 from src.policies.batching import BATCHING_RULES
 from src.policies.dispatch import DISPATCH_RULES
 from src.policies.routing import route_nn_2opt, route_s_shape
+from src.replay.events import reconstruct_pick_times
+from src.replay.layout import RECEIVING_BIN_ID, STAGING_BIN_ID, door_bin_id
 
 __all__ = ["Policies", "SimulationResult", "StochasticStreams", "run_simulation"]
 
@@ -129,6 +131,7 @@ class PendingOrder:
     line_volume: np.ndarray
     line_level: np.ndarray
     total_lines: int
+    line_sku: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=object))
     remaining: list[int] = field(default_factory=list)
     predicted_pick_s: float = 0.0
     risk_score: float = 0.0
@@ -173,6 +176,7 @@ def run_simulation(
     window_start_day: int,
     log_risk_snapshots: bool = False,
     trace_interval_h: float | None = None,
+    event_log: object | None = None,
     sim_cfg: SimulationConfig | None = None,
     picking_cfg: PickingConfig | None = None,
     truck_cfg: TruckConfig | None = None,
@@ -196,6 +200,8 @@ def run_simulation(
     slot_level = slots["level"].to_numpy()
     slot_aisle = slots["aisle"].to_numpy()
     slot_receiving = slots["receiving_distance"].to_numpy()
+    slot_ids = slots["slot_id"].to_numpy() if event_log is not None else None
+    truck_ids = truck_schedule["truck_id"].to_numpy() if event_log is not None else None
 
     sku_to_slot = {
         row.sku_id: slot_index[row.slot_id]
@@ -237,6 +243,7 @@ def run_simulation(
             line_volume=line_volume,
             line_level=slot_level[line_slot],
             total_lines=len(line_slot),
+            line_sku=skus if event_log is not None else np.empty(0, dtype=object),
             remaining=list(range(len(line_slot))),
         )
         all_orders.append(order)
@@ -289,6 +296,10 @@ def run_simulation(
     risk_snapshots: list[pd.DataFrame] = []
     trace_records: list[dict] = []
     tour_counter = {"n": 0}
+    putaway_counter = {"n": 0}
+    free_doors = [door_bin_id(i) for i in range(truck_cfg.n_docks)] if event_log is not None else []
+    free_loaders = [f"LT{i + 1:02d}" for i in range(truck_cfg.n_load_teams)] if event_log is not None else []
+    free_putaway = [f"PA{i + 1:02d}" for i in range(picking_cfg.n_putaway_workers)] if event_log is not None else []
 
     def congestion_at(now_s: float) -> float:
         bucket = min(int(now_s / _CONGESTION_BUCKET_S), streams.congestion.size - 1)
@@ -328,7 +339,7 @@ def run_simulation(
         stop_units = np.concatenate([np.asarray(o.line_units)[li] for o, li in tour])
         stop_levels = np.concatenate([np.asarray(o.line_level)[li] for o, li in tour])
 
-        _, distance = routing_fn(
+        route_order, distance = routing_fn(
             slot_x[stop_slots], slot_y[stop_slots], warehouse_cfg.dock_x, cross_aisle_ys
         )
 
@@ -363,7 +374,16 @@ def run_simulation(
             "max_level": int(stop_levels.max()),
             "duration_s": float(duration),
         }
-        return duration, record
+        routed_meta = None
+        if event_log is not None:
+            routed_meta = (
+                route_order,
+                stop_slots,
+                stop_units,
+                [o.order_id for o, li in tour for _ in li],
+                [str(o.line_sku[i]) for o, li in tour for i in li],
+            )
+        return duration, record, routed_meta
 
     def picker_worker(picker_id: int):
         while True:
@@ -377,11 +397,69 @@ def run_simulation(
                 yield env.timeout(_POLL_S)
                 continue
 
-            duration, record = execute_tour(tour, picker_id, env.now)
+            duration, record, routed_meta = execute_tour(tour, picker_id, env.now)
             yield env.timeout(duration)
 
             record["end_s"] = env.now
             tour_records.append(record)
+
+            if event_log is not None and routed_meta is not None:
+                route_order, stop_slots, stop_units, stop_orders, stop_skus = routed_meta
+                wo_id = record["tour_id"]
+                picker_str = f"P{picker_id + 1:02d}"
+                start_s = float(record["start_s"])
+                end_s = float(record["end_s"])
+                routed_slots = stop_slots[route_order]
+                routed_bins = [str(slot_ids[s]) for s in routed_slots]
+                event_log.emit(
+                    start_s,
+                    "WO_STARTED",
+                    actor_kind="PICKER",
+                    actor_id=picker_str,
+                    wo_id=wo_id,
+                    wo_type="PICK",
+                    extra={
+                        "stops": routed_bins,
+                        "orders": [o.order_id for o, _ in tour],
+                        "distance_m": round(float(record["route_distance_m"]), 3),
+                        "duration_s": round(float(duration), 3),
+                    },
+                )
+                task_times = reconstruct_pick_times(
+                    start_s,
+                    duration,
+                    slot_x[routed_slots],
+                    slot_y[routed_slots],
+                    dock_x=warehouse_cfg.dock_x,
+                    cross_aisle_ys=cross_aisle_ys,
+                    walking_speed_mps=picking_cfg.walking_speed_mps,
+                    per_line_time_s=picking_cfg.per_line_time_s,
+                )
+                for task_n, (t_task, r_idx) in enumerate(zip(task_times, route_order), start=1):
+                    t_clamped = min(max(float(t_task), start_s), end_s)
+                    event_log.emit(
+                        t_clamped,
+                        "TASK_CONFIRMED",
+                        actor_kind="PICKER",
+                        actor_id=picker_str,
+                        order_id=stop_orders[r_idx],
+                        wo_id=wo_id,
+                        wt_id=f"{wo_id}-{task_n:03d}",
+                        wo_type="PICK",
+                        bin_id=str(slot_ids[stop_slots[r_idx]]),
+                        dst_bin_id=STAGING_BIN_ID,
+                        product_id=stop_skus[r_idx],
+                        qty=int(round(stop_units[r_idx])),
+                        derived=True,
+                    )
+                event_log.emit(
+                    end_s,
+                    "WO_FINISHED",
+                    actor_kind="PICKER",
+                    actor_id=picker_str,
+                    wo_id=wo_id,
+                    wo_type="PICK",
+                )
 
             for order, _ in tour:
                 if order.remaining or order.staged_s is not None:
@@ -391,6 +469,15 @@ def run_simulation(
                 # loading operation reaching back and stalling picking.
                 yield staging_area.put(1)
                 order.staged_s = env.now
+                if event_log is not None:
+                    event_log.emit(
+                        env.now,
+                        "ORDER_STAGED",
+                        actor_kind="ORDER",
+                        actor_id=order.order_id,
+                        order_id=order.order_id,
+                        bin_id=STAGING_BIN_ID,
+                    )
                 if order in pending_orders:
                     pending_orders.remove(order)
 
@@ -400,6 +487,25 @@ def run_simulation(
             if delay > 0:
                 yield env.timeout(delay)
             pending_orders.append(order)
+            if event_log is not None:
+                event_log.emit(
+                    order.created_s,
+                    "ORDER_CREATED",
+                    actor_kind="ORDER",
+                    actor_id=order.order_id,
+                    order_id=order.order_id,
+                    tu_id=str(truck_ids[order.original_truck_idx]),
+                )
+                release_s = max(order.created_s, order.deadline_s - release_horizon_s)
+                if release_s <= horizon_s:
+                    event_log.emit(
+                        release_s,
+                        "ORDER_RELEASED",
+                        actor_kind="ORDER",
+                        actor_id=order.order_id,
+                        order_id=order.order_id,
+                        derived=True,
+                    )
 
     def risk_refresh():
         """Periodically rescore pending orders, the way a WMS would.
@@ -441,6 +547,14 @@ def run_simulation(
         arrival = float(row.arrival_s)
         if arrival > 0:
             yield env.timeout(arrival)
+        if event_log is not None:
+            event_log.emit(
+                arrival,
+                "TU_ARRIVED",
+                actor_kind="TU",
+                actor_id=row.truck_id,
+                tu_id=row.truck_id,
+            )
 
         # Wait in the yard until it is nearly time to load.
         load_start_target = float(row.departure_s) - float(row.loading_s)
@@ -451,51 +565,105 @@ def run_simulation(
         with docks.request() as dock_req:
             yield dock_req
             dock_wait = env.now - queue_entry
+            door_id = free_doors.pop(0) if event_log is not None else None
+            try:
+                if event_log is not None:
+                    event_log.emit(
+                        env.now,
+                        "TU_DOCKED",
+                        actor_kind="TU",
+                        actor_id=row.truck_id,
+                        tu_id=row.truck_id,
+                        bin_id=door_id,
+                    )
 
-            with loaders.request() as crew:
-                yield crew
-                crew_wait = env.now - queue_entry - dock_wait
-                # Everything on the staging lanes at this moment is loadable;
-                # anything still being picked has already missed this truck.
-                cutoff = env.now
+                with loaders.request() as crew:
+                    yield crew
+                    crew_wait = env.now - queue_entry - dock_wait
+                    lt_id = free_loaders.pop(0) if event_log is not None else None
+                    try:
+                        if event_log is not None:
+                            event_log.emit(
+                                env.now,
+                                "LOADING_STARTED",
+                                actor_kind="LOAD_TEAM",
+                                actor_id=lt_id,
+                                tu_id=row.truck_id,
+                            )
+                        # Everything on the staging lanes at this moment is loadable;
+                        # anything still being picked has already missed this truck.
+                        cutoff = env.now
 
-                assigned = orders_by_truck.get(int(row.Index), [])
-                loadable = [
-                    o for o in assigned
-                    if o.shipped_s is None
-                    and o.staged_s is not None
-                    and o.staged_s <= cutoff
-                ]
-                ready = _order_for_loading(loadable, policies.loading, truck_cfg)
+                        assigned = orders_by_truck.get(int(row.Index), [])
+                        loadable = [
+                            o for o in assigned
+                            if o.shipped_s is None
+                            and o.staged_s is not None
+                            and o.staged_s <= cutoff
+                        ]
+                        ready = _order_for_loading(loadable, policies.loading, truck_cfg)
 
-                # The crew has until departure, and never less than a minimum
-                # turn -- a truck that arrived late still gets loaded, it just
-                # leaves late.
-                window = max(
-                    float(row.departure_s) - env.now,
-                    truck_cfg.min_loading_window_h * 3600.0,
-                )
-                spent, loaded = 0.0, []
-                for order in ready:
-                    cost = _loading_cost(order, truck_cfg)
-                    if spent + cost > window or len(loaded) >= int(row.capacity_orders):
-                        break
-                    spent += cost
-                    loaded.append(order)
+                        # The crew has until departure, and never less than a minimum
+                        # turn -- a truck that arrived late still gets loaded, it just
+                        # leaves late.
+                        window = max(
+                            float(row.departure_s) - env.now,
+                            truck_cfg.min_loading_window_h * 3600.0,
+                        )
+                        spent, loaded = 0.0, []
+                        for order in ready:
+                            cost = _loading_cost(order, truck_cfg)
+                            if spent + cost > window or len(loaded) >= int(row.capacity_orders):
+                                break
+                            spent += cost
+                            loaded.append(order)
 
-                yield env.timeout(spent)
-                if loaded:
-                    yield staging_area.get(len(loaded))
-                for order in loaded:
-                    order.loaded_s = env.now
+                        yield env.timeout(spent)
+                        if loaded:
+                            yield staging_area.get(len(loaded))
+                        for order in loaded:
+                            order.loaded_s = env.now
+                            if event_log is not None:
+                                event_log.emit(
+                                    env.now,
+                                    "ORDER_LOADED",
+                                    actor_kind="LOAD_TEAM",
+                                    actor_id=lt_id,
+                                    order_id=order.order_id,
+                                    tu_id=row.truck_id,
+                                )
+                    finally:
+                        if lt_id is not None:
+                            free_loaders.append(lt_id)
+            finally:
+                if door_id is not None:
+                    free_doors.append(door_id)
 
         departure = max(env.now, float(row.departure_s))
         if env.now < departure:
             yield env.timeout(departure - env.now)
 
+        if event_log is not None:
+            event_log.emit(
+                departure,
+                "TU_DEPARTED",
+                actor_kind="TU",
+                actor_id=row.truck_id,
+                tu_id=row.truck_id,
+            )
+
         for order in loaded:
             order.shipped_s = departure
             order.shipped_truck_idx = int(row.Index)
+            if event_log is not None:
+                event_log.emit(
+                    departure,
+                    "ORDER_SHIPPED",
+                    actor_kind="ORDER",
+                    actor_id=order.order_id,
+                    order_id=order.order_id,
+                    tu_id=row.truck_id,
+                )
 
         rolled_picking = rolled_loading = 0
         for order in assigned:
@@ -505,10 +673,12 @@ def run_simulation(
             # an order that rolls twice was really lost at the first hurdle.
             if order.staged_s is not None and order.staged_s <= cutoff:
                 rolled_loading += 1
+                cause_upper = "LOADING"
                 if not order.miss_cause:
                     order.miss_cause = "loading"
             else:
                 rolled_picking += 1
+                cause_upper = "PICKING"
                 if not order.miss_cause:
                     order.miss_cause = "picking"
 
@@ -516,9 +686,20 @@ def run_simulation(
             # next index.
             nxt = int(np.searchsorted(departure_by_idx, env.now, side="right"))
             target = max(order.truck_idx + 1, nxt)
+            new_tu = str(truck_ids[target]) if (event_log is not None and target < departure_by_idx.size) else None
             if target < departure_by_idx.size:
                 order.truck_idx = target
                 orders_by_truck.setdefault(target, []).append(order)
+            if event_log is not None:
+                event_log.emit(
+                    departure,
+                    "ORDER_MISSED",
+                    actor_kind="ORDER",
+                    actor_id=order.order_id,
+                    order_id=order.order_id,
+                    tu_id=row.truck_id,
+                    extra={"cause": cause_upper, "new_tu_id": new_tu},
+                )
 
         truck_records.append(
             {
@@ -552,25 +733,76 @@ def run_simulation(
     def putaway_task(row, arrival_s: float):
         with putaway_crew.request() as req:
             yield req
-            slot = sku_to_slot[row.sku_id]
-            distance = 2.0 * float(slot_receiving[slot])
-            duration = (
-                picking_cfg.setup_time_s
-                + distance / picking_cfg.walking_speed_mps * congestion_at(env.now)
-                + picking_cfg.per_unit_time_s * float(row.units)
-            )
-            yield env.timeout(duration)
-            putaway_records.append(
-                {
-                    "receipt_id": row.receipt_id,
-                    "sku_id": row.sku_id,
-                    "units": int(row.units),
-                    "arrival_s": arrival_s,
-                    "completed_s": env.now,
-                    "distance_m": distance,
-                    "duration_s": duration,
-                }
-            )
+            pa_id = free_putaway.pop(0) if event_log is not None else None
+            try:
+                slot = sku_to_slot[row.sku_id]
+                distance = 2.0 * float(slot_receiving[slot])
+                duration = (
+                    picking_cfg.setup_time_s
+                    + distance / picking_cfg.walking_speed_mps * congestion_at(env.now)
+                    + picking_cfg.per_unit_time_s * float(row.units)
+                )
+                pa_start = env.now
+                yield env.timeout(duration)
+                pa_end = env.now
+                putaway_records.append(
+                    {
+                        "receipt_id": row.receipt_id,
+                        "sku_id": row.sku_id,
+                        "units": int(row.units),
+                        "arrival_s": arrival_s,
+                        "completed_s": pa_end,
+                        "distance_m": distance,
+                        "duration_s": duration,
+                    }
+                )
+                if event_log is not None:
+                    pa_n = putaway_counter["n"] + 1
+                    putaway_counter["n"] = pa_n
+                    pa_wo = f"PA{pa_n:06d}"
+                    dst_bin = str(slot_ids[slot])
+                    t_task = pa_start + 0.5 * (pa_end - pa_start)
+                    event_log.emit(
+                        pa_start,
+                        "WO_STARTED",
+                        actor_kind="PUTAWAY",
+                        actor_id=pa_id,
+                        inbound_id=row.receipt_id,
+                        wo_id=pa_wo,
+                        wo_type="PUTAWAY",
+                        extra={
+                            "stops": [dst_bin],
+                            "distance_m": round(distance, 3),
+                            "duration_s": round(duration, 3),
+                        },
+                    )
+                    event_log.emit(
+                        t_task,
+                        "TASK_CONFIRMED",
+                        actor_kind="PUTAWAY",
+                        actor_id=pa_id,
+                        inbound_id=row.receipt_id,
+                        wo_id=pa_wo,
+                        wt_id=f"{pa_wo}-001",
+                        wo_type="PUTAWAY",
+                        bin_id=RECEIVING_BIN_ID,
+                        dst_bin_id=dst_bin,
+                        product_id=row.sku_id,
+                        qty=int(row.units),
+                        derived=True,
+                    )
+                    event_log.emit(
+                        pa_end,
+                        "WO_FINISHED",
+                        actor_kind="PUTAWAY",
+                        actor_id=pa_id,
+                        inbound_id=row.receipt_id,
+                        wo_id=pa_wo,
+                        wo_type="PUTAWAY",
+                    )
+            finally:
+                if pa_id is not None:
+                    free_putaway.append(pa_id)
 
     def trace():
         """Periodic snapshot of the whole system.
