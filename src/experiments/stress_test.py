@@ -20,6 +20,7 @@ whether the *gap* between baseline and optimised survives, narrows, or inverts.
 
 from __future__ import annotations
 
+import argparse
 import dataclasses
 
 import numpy as np
@@ -28,8 +29,10 @@ from scipy import stats
 
 from config import CONFIG, REPORTS_DIR
 from src.calibration.fit_parameters import load_calibration
-from src.experiments.pipeline import load_or_build_context, run_scenario
+from src.experiments._parallel import get_worker_tables, init_worker_tables, run_tasks
+from src.experiments.pipeline import SCENARIOS, load_or_build_context, run_scenario
 from src.simulation.catalog import build_catalog
+from src.simulation.engine import Policies, StochasticStreams, run_simulation
 from src.simulation.orders import generate_demand_and_orders
 from src.simulation.trucks import build_truck_schedule
 
@@ -71,7 +74,67 @@ def _delayed_trucks(multiplier: float) -> pd.DataFrame:
     return build_truck_schedule(CONFIG.demand.history_days + 3, rng, truck_cfg)
 
 
-def run_stress_tests(context, n_replications: int | None = None) -> pd.DataFrame:
+_STRESS_OVERRIDES_CACHE: dict[str, dict] = {}
+
+
+def _stress_worker(task: dict) -> dict:
+    tables = get_worker_tables()
+    cond = task["condition"]
+    if cond not in _STRESS_OVERRIDES_CACHE:
+        exp = CONFIG.experiment
+        if cond == "demand_surge":
+            so, sl = _surge_orders(exp.demand_surge_multiplier)
+            _STRESS_OVERRIDES_CACHE[cond] = {"orders": so, "order_lines": sl}
+        elif cond == "truck_delay_heavy":
+            _STRESS_OVERRIDES_CACHE[cond] = {"truck_schedule": _delayed_trucks(exp.truck_delay_multiplier)}
+        elif cond == "picker_shortage":
+            _STRESS_OVERRIDES_CACHE[cond] = {
+                "picking_cfg": dataclasses.replace(CONFIG.picking, n_pickers=exp.picker_shortage_count)
+            }
+        else:
+            _STRESS_OVERRIDES_CACHE[cond] = {}
+
+    ov = _STRESS_OVERRIDES_CACHE[cond]
+    sim_cfg = CONFIG.simulation
+    picking_cfg = ov.get("picking_cfg", CONFIG.picking)
+    spec = SCENARIOS[task["scenario"]]
+    policies = Policies(
+        slot_assignment=task["slot_assignment"],
+        dispatch=spec["dispatch"],
+        batching=spec["batching"],
+        routing=spec["routing"],
+        loading=spec.get("loading", "fifo"),
+        name=task["scenario"],
+    )
+    streams = StochasticStreams.build(
+        (sim_cfg.window_days + 2) * 86400.0,
+        picking_cfg.n_pickers,
+        sim_cfg.seed + 777 + int(task["replication"]) * CONFIG.experiment.replication_seed_offset,
+        picking_cfg,
+    )
+    kpis = run_simulation(
+        slots=tables["warehouse_slots"],
+        catalog=tables["sku_catalog"],
+        orders=ov.get("orders", tables["orders"]),
+        order_lines=ov.get("order_lines", tables["order_lines"]),
+        receipts=tables["putaway_receipts"],
+        truck_schedule=ov.get("truck_schedule", tables["trucks"]),
+        policies=policies,
+        streams=streams,
+        window_start_day=int(task["window_start_day"]),
+        picking_cfg=picking_cfg,
+    ).kpis
+    return {
+        "condition": cond,
+        "scenario": task["scenario"],
+        "replication": int(task["replication"]),
+        **kpis,
+    }
+
+
+def run_stress_tests(
+    context, n_replications: int | None = None, *, max_workers: int = 1
+) -> pd.DataFrame:
     experiment = CONFIG.experiment
     # The baseline's own run-to-run spread at this load is large, so a small
     # number of replications leaves the interval too wide to conclude anything.
@@ -84,39 +147,59 @@ def run_stress_tests(context, n_replications: int | None = None) -> pd.DataFrame
             f"below n_pickers ({CONFIG.picking.n_pickers}) to be a shortage at all"
         )
 
-    surge_orders, surge_lines = _surge_orders(experiment.demand_surge_multiplier)
-    delayed = _delayed_trucks(experiment.truck_delay_multiplier)
-    short_crew = dataclasses.replace(
-        CONFIG.picking, n_pickers=experiment.picker_shortage_count
-    )
+    if max_workers <= 1:
+        surge_orders, surge_lines = _surge_orders(experiment.demand_surge_multiplier)
+        delayed = _delayed_trucks(experiment.truck_delay_multiplier)
+        short_crew = dataclasses.replace(
+            CONFIG.picking, n_pickers=experiment.picker_shortage_count
+        )
 
-    conditions = {
-        "normal": {},
-        "demand_surge": {"orders": surge_orders, "order_lines": surge_lines},
-        "truck_delay_heavy": {"truck_schedule": delayed},
-        "picker_shortage": {"picking_cfg": short_crew},
-    }
+        conditions = {
+            "normal": {},
+            "demand_surge": {"orders": surge_orders, "order_lines": surge_lines},
+            "truck_delay_heavy": {"truck_schedule": delayed},
+            "picker_shortage": {"picking_cfg": short_crew},
+        }
 
-    rows = []
-    for condition, overrides in conditions.items():
+        rows = []
+        for condition, overrides in conditions.items():
+            for rep in range(n_replications):
+                for scenario in SCENARIOS_UNDER_TEST:
+                    result = run_scenario(
+                        context, scenario, seed_offset=rep * offset, **overrides
+                    )
+                    rows.append(
+                        {
+                            "condition": condition,
+                            "scenario": scenario,
+                            "replication": rep,
+                            **result.kpis,
+                        }
+                    )
+                print(
+                    f"  {condition:<18} rep {rep}  "
+                    f"baseline {rows[-2]['on_time_rate']:.4f}  "
+                    f"optimized {rows[-1]['on_time_rate']:.4f}"
+                )
+        return pd.DataFrame(rows)
+
+    assigns = {"baseline": context.abc_assignment, "optimized": context.urgency_assignment}
+    tasks = []
+    for cond in ("normal", "demand_surge", "truck_delay_heavy", "picker_shortage"):
         for rep in range(n_replications):
             for scenario in SCENARIOS_UNDER_TEST:
-                result = run_scenario(
-                    context, scenario, seed_offset=rep * offset, **overrides
-                )
-                rows.append(
+                tasks.append(
                     {
-                        "condition": condition,
+                        "condition": cond,
                         "scenario": scenario,
                         "replication": rep,
-                        **result.kpis,
+                        "slot_assignment": assigns[scenario],
+                        "window_start_day": int(context.window_start_day),
                     }
                 )
-            print(
-                f"  {condition:<18} rep {rep}  "
-                f"baseline {rows[-2]['on_time_rate']:.4f}  "
-                f"optimized {rows[-1]['on_time_rate']:.4f}"
-            )
+    rows = run_tasks(
+        _stress_worker, tasks, max_workers=max_workers, init_fn=init_worker_tables
+    )
     return pd.DataFrame(rows)
 
 
@@ -152,14 +235,18 @@ def summarise(raw: pd.DataFrame, kpi: str = "on_time_rate") -> pd.DataFrame:
     )
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Stress test suite.")
+    parser.add_argument("--workers", type=int, default=1, help="Parallel worker processes")
+    args = parser.parse_args(argv)
+
     pd.set_option("display.width", 200)
 
     # Reuses the cached artefacts on purpose: the whole point is that nothing
     # is refitted for the stressed conditions.
     context = load_or_build_context()
-    print("\nStress testing (models and slotting stay as fitted under normal conditions)\n")
-    raw = run_stress_tests(context)
+    print(f"\nStress testing (workers={args.workers})\n")
+    raw = run_stress_tests(context, max_workers=args.workers)
 
     for kpi in ("on_time_rate", "distance_per_line_m", "mean_tardiness_h"):
         print("\n" + "=" * 92)

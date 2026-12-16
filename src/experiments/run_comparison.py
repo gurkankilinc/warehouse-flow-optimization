@@ -22,12 +22,16 @@ would prove nothing.
 
 from __future__ import annotations
 
+import argparse
+
 import numpy as np
 import pandas as pd
 from scipy import stats
 
 from config import CONFIG, REPORTS_DIR
+from src.experiments._parallel import get_worker_tables, init_worker_tables, run_tasks
 from src.experiments.pipeline import SCENARIOS, build_context, run_scenario, save_context
+from src.simulation.engine import Policies, StochasticStreams, run_simulation
 
 __all__ = ["run_all_scenarios", "summarise"]
 
@@ -45,22 +49,92 @@ HEADLINE_KPIS = [
 ]
 
 
-def run_all_scenarios(context, n_replications: int | None = None) -> pd.DataFrame:
+def _comparison_worker(task: dict) -> dict:
+    tables = get_worker_tables()
+    sim_cfg = CONFIG.simulation
+    spec = SCENARIOS[task["scenario"]]
+    policies = Policies(
+        slot_assignment=task["slot_assignment"],
+        dispatch=spec["dispatch"],
+        batching=spec["batching"],
+        routing=spec["routing"],
+        loading=spec.get("loading", "fifo"),
+        pick_time_model=task["pick_time_model"],
+        risk_model=task["risk_model"],
+        name=task["scenario"],
+    )
+    streams = StochasticStreams.build(
+        (sim_cfg.window_days + 2) * 86400.0,
+        CONFIG.picking.n_pickers,
+        sim_cfg.seed + 777 + int(task["replication"]) * CONFIG.experiment.replication_seed_offset,
+        CONFIG.picking,
+    )
+    result = run_simulation(
+        slots=tables["warehouse_slots"],
+        catalog=tables["sku_catalog"],
+        orders=tables["orders"],
+        order_lines=tables["order_lines"],
+        receipts=tables["putaway_receipts"],
+        truck_schedule=tables["trucks"],
+        policies=policies,
+        streams=streams,
+        window_start_day=int(task["window_start_day"]),
+    )
+    row = {"scenario": task["scenario"], "replication": int(task["replication"])}
+    row.update(result.kpis)
+    return row
+
+
+def run_all_scenarios(
+    context, n_replications: int | None = None, *, max_workers: int = 1
+) -> pd.DataFrame:
     n_replications = n_replications or CONFIG.experiment.n_replications
     offset = CONFIG.experiment.replication_seed_offset
 
-    rows = []
+    if max_workers <= 1:
+        rows = []
+        for rep in range(n_replications):
+            for scenario in SCENARIOS:
+                result = run_scenario(context, scenario, seed_offset=rep * offset)
+                row = {"scenario": scenario, "replication": rep}
+                row.update(result.kpis)
+                rows.append(row)
+                print(
+                    f"  rep {rep}  {scenario:<14} "
+                    f"on-time {result.kpis['on_time_rate']:.4f}  "
+                    f"dist/line {result.kpis['distance_per_line_m']:.2f} m"
+                )
+        return pd.DataFrame(rows)
+
+    tasks = []
     for rep in range(n_replications):
         for scenario in SCENARIOS:
-            result = run_scenario(context, scenario, seed_offset=rep * offset)
-            row = {"scenario": scenario, "replication": rep}
-            row.update(result.kpis)
-            rows.append(row)
-            print(
-                f"  rep {rep}  {scenario:<14} "
-                f"on-time {result.kpis['on_time_rate']:.4f}  "
-                f"dist/line {result.kpis['distance_per_line_m']:.2f} m"
+            spec = SCENARIOS[scenario]
+            assign = (
+                context.urgency_assignment
+                if spec["slotting"] == "urgency"
+                else context.abc_assignment
             )
+            need_ml = spec["dispatch"] == "risk_aware"
+            tasks.append(
+                {
+                    "scenario": scenario,
+                    "replication": rep,
+                    "slot_assignment": assign,
+                    "pick_time_model": context.pick_time_model if need_ml else None,
+                    "risk_model": context.risk_model if need_ml else None,
+                    "window_start_day": int(context.window_start_day),
+                }
+            )
+    rows = run_tasks(
+        _comparison_worker, tasks, max_workers=max_workers, init_fn=init_worker_tables
+    )
+    for row in rows:
+        print(
+            f"  rep {row['replication']}  {row['scenario']:<14} "
+            f"on-time {row['on_time_rate']:.4f}  "
+            f"dist/line {row['distance_per_line_m']:.2f} m"
+        )
     return pd.DataFrame(rows)
 
 
@@ -104,14 +178,18 @@ def paired_deltas(raw: pd.DataFrame, kpi: str = "on_time_rate") -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Scenario comparison and ablation.")
+    parser.add_argument("--workers", type=int, default=1, help="Parallel worker processes")
+    args = parser.parse_args(argv)
+
     pd.set_option("display.width", 220)
 
     context = build_context()
     save_context(context)  # so the dashboard does not have to retrain anything
     print(f"\nRunning {len(SCENARIOS)} scenarios x "
-          f"{CONFIG.experiment.n_replications} replications\n")
-    raw = run_all_scenarios(context)
+          f"{CONFIG.experiment.n_replications} replications (workers={args.workers})\n")
+    raw = run_all_scenarios(context, max_workers=args.workers)
 
     print("\n" + "=" * 100)
     print("SCENARIO SUMMARY  (mean over replications)")

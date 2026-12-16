@@ -28,11 +28,13 @@ The sweep isolates each idea:
 
 from __future__ import annotations
 
+import argparse
 import dataclasses
 
 import pandas as pd
 
 from config import CONFIG, REPORTS_DIR
+from src.experiments._parallel import get_worker_tables, init_worker_tables, run_tasks
 from src.experiments.pipeline import load_or_build_context
 from src.simulation.engine import Policies, StochasticStreams, run_simulation
 
@@ -69,7 +71,47 @@ def _run(context, dispatch, *, use_pick_model=False, use_risk_model=False,
     ).kpis
 
 
-def run_dispatch_study(context, n_replications: int = 2) -> pd.DataFrame:
+def _dispatch_worker(task: dict) -> dict:
+    tables = get_worker_tables()
+    sim = CONFIG.simulation
+    policies = Policies(
+        slot_assignment=task["slot_assignment"],
+        dispatch=task["dispatch"],
+        batching="sequential",
+        routing="s_shape",
+        pick_time_model=task["pick_time_model"],
+        risk_model=task["risk_model"],
+    )
+    streams = StochasticStreams.build(
+        (sim.window_days + 2) * 86400.0,
+        CONFIG.picking.n_pickers,
+        CONFIG.simulation.seed + 777 + int(task["replication"]) * CONFIG.experiment.replication_seed_offset,
+    )
+    kpis = run_simulation(
+        slots=tables["warehouse_slots"],
+        catalog=tables["sku_catalog"],
+        orders=tables["orders"],
+        order_lines=tables["order_lines"],
+        receipts=tables["putaway_receipts"],
+        truck_schedule=tables["trucks"],
+        policies=policies,
+        streams=streams,
+        window_start_day=int(task["window_start_day"]),
+        policy_cfg=task["policy_cfg"],
+    ).kpis
+    return {
+        "variant": task["variant"],
+        "replication": int(task["replication"]),
+        "on_time_rate": kpis["on_time_rate"],
+        "missed_pct": 100 * (1 - kpis["on_time_rate"]),
+        "p95_tardiness_h": kpis["p95_tardiness_h"],
+        "mean_orders_per_tour": kpis["mean_orders_per_tour"],
+    }
+
+
+def run_dispatch_study(
+    context, n_replications: int = 2, *, max_workers: int = 1
+) -> pd.DataFrame:
     variants: list[tuple[str, dict]] = [
         ("fifo", dict(dispatch="fifo")),
         ("edd (baseline)", dict(dispatch="edd")),
@@ -93,30 +135,55 @@ def run_dispatch_study(context, n_replications: int = 2) -> pd.DataFrame:
             )
         )
 
-    rows = []
-    for label, kwargs in variants:
+    if max_workers <= 1:
+        rows = []
+        for label, kwargs in variants:
+            for rep in range(n_replications):
+                kpis = _run(context, rep=rep, **kwargs)
+                rows.append(
+                    {
+                        "variant": label,
+                        "replication": rep,
+                        "on_time_rate": kpis["on_time_rate"],
+                        "missed_pct": 100 * (1 - kpis["on_time_rate"]),
+                        "p95_tardiness_h": kpis["p95_tardiness_h"],
+                        "mean_orders_per_tour": kpis["mean_orders_per_tour"],
+                    }
+                )
+            print(f"  {label:<34} on-time {rows[-1]['on_time_rate']:.4f}")
+        return pd.DataFrame(rows)
+
+    tasks = []
+    for label, kw in variants:
         for rep in range(n_replications):
-            kpis = _run(context, rep=rep, **kwargs)
-            rows.append(
+            tasks.append(
                 {
                     "variant": label,
                     "replication": rep,
-                    "on_time_rate": kpis["on_time_rate"],
-                    "missed_pct": 100 * (1 - kpis["on_time_rate"]),
-                    "p95_tardiness_h": kpis["p95_tardiness_h"],
-                    "mean_orders_per_tour": kpis["mean_orders_per_tour"],
+                    "dispatch": kw["dispatch"],
+                    "slot_assignment": context.abc_assignment,
+                    "pick_time_model": context.pick_time_model if kw.get("use_pick_model") else None,
+                    "risk_model": context.risk_model if kw.get("use_risk_model") else None,
+                    "policy_cfg": kw.get("policy_cfg"),
+                    "window_start_day": int(context.window_start_day),
                 }
             )
-        print(f"  {label:<34} on-time {rows[-1]['on_time_rate']:.4f}")
+    rows = run_tasks(
+        _dispatch_worker, tasks, max_workers=max_workers, init_fn=init_worker_tables
+    )
     return pd.DataFrame(rows)
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Dispatch rule study.")
+    parser.add_argument("--workers", type=int, default=1, help="Parallel worker processes")
+    args = parser.parse_args(argv)
+
     pd.set_option("display.width", 200)
 
     context = load_or_build_context()
-    print("\nDispatch rule study (ABC slotting, sequential batching, S-shape routing)\n")
-    raw = run_dispatch_study(context)
+    print(f"\nDispatch rule study (workers={args.workers})\n")
+    raw = run_dispatch_study(context, max_workers=args.workers)
 
     summary = (
         raw.groupby("variant", sort=False)

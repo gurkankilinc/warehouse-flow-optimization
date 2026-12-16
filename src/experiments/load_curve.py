@@ -26,6 +26,7 @@ separate script rather than part of the main comparison.
 
 from __future__ import annotations
 
+import argparse
 import dataclasses
 
 import numpy as np
@@ -33,8 +34,10 @@ import pandas as pd
 
 from config import CONFIG, REPORTS_DIR
 from src.calibration.fit_parameters import load_calibration
-from src.experiments.pipeline import load_or_build_context, run_scenario
+from src.experiments._parallel import get_worker_tables, init_worker_tables, run_tasks
+from src.experiments.pipeline import SCENARIOS as PIPELINE_SCENARIOS, load_or_build_context, run_scenario
 from src.simulation.catalog import build_catalog
+from src.simulation.engine import Policies, StochasticStreams, run_simulation
 from src.simulation.orders import generate_demand_and_orders
 
 __all__ = ["run_load_curve"]
@@ -53,48 +56,121 @@ def _orders_at(base_per_day: float) -> tuple[pd.DataFrame, pd.DataFrame]:
     return generated.orders, generated.order_lines
 
 
-def run_load_curve(context, levels=DEFAULT_LEVELS, n_replications: int = 2) -> pd.DataFrame:
-    rows = []
+_LOAD_CACHE: dict[float, tuple[pd.DataFrame, pd.DataFrame]] = {}
+
+
+def _load_worker(task: dict) -> dict:
+    tables = get_worker_tables()
+    level = float(task["orders_per_day"])
+    if level not in _LOAD_CACHE:
+        _LOAD_CACHE[level] = _orders_at(level)
+    orders, order_lines = _LOAD_CACHE[level]
+
+    sim_cfg = CONFIG.simulation
+    spec = PIPELINE_SCENARIOS[task["scenario"]]
+    policies = Policies(
+        slot_assignment=task["slot_assignment"],
+        dispatch=spec["dispatch"],
+        batching=spec["batching"],
+        routing=spec["routing"],
+        loading=spec.get("loading", "fifo"),
+        name=task["scenario"],
+    )
+    streams = StochasticStreams.build(
+        (sim_cfg.window_days + 2) * 86400.0,
+        CONFIG.picking.n_pickers,
+        sim_cfg.seed + 777 + int(task["replication"]) * CONFIG.experiment.replication_seed_offset,
+        CONFIG.picking,
+    )
+    kpis = run_simulation(
+        slots=tables["warehouse_slots"],
+        catalog=tables["sku_catalog"],
+        orders=orders,
+        order_lines=order_lines,
+        receipts=tables["putaway_receipts"],
+        truck_schedule=tables["trucks"],
+        policies=policies,
+        streams=streams,
+        window_start_day=int(task["window_start_day"]),
+    ).kpis
+    return {
+        "orders_per_day": task["orders_per_day"],
+        "scenario": task["scenario"],
+        "replication": int(task["replication"]),
+        "on_time_rate": kpis["on_time_rate"],
+        "picker_utilisation": kpis.get("picker_utilisation", float("nan")),
+        "orders_measured": kpis["orders_measured"],
+    }
+
+
+def run_load_curve(
+    context, levels=DEFAULT_LEVELS, n_replications: int = 2, *, max_workers: int = 1
+) -> pd.DataFrame:
+    if max_workers <= 1:
+        rows = []
+        for level in levels:
+            orders, order_lines = _orders_at(level)
+            for scenario in SCENARIOS:
+                for rep in range(n_replications):
+                    kpis = run_scenario(
+                        context,
+                        scenario,
+                        seed_offset=rep * CONFIG.experiment.replication_seed_offset,
+                        orders=orders,
+                        order_lines=order_lines,
+                    ).kpis
+                    rows.append(
+                        {
+                            "orders_per_day": level,
+                            "scenario": scenario,
+                            "replication": rep,
+                            "on_time_rate": kpis["on_time_rate"],
+                            "picker_utilisation": kpis.get("picker_utilisation", float("nan")),
+                            "orders_measured": kpis["orders_measured"],
+                        }
+                    )
+            summary = (
+                pd.DataFrame(rows)
+                .query("orders_per_day == @level")
+                .groupby("scenario")["on_time_rate"]
+                .mean()
+            )
+            print(
+                f"  {level:>4} orders/day   "
+                + "   ".join(f"{s} {v:.4f}" for s, v in summary.items())
+            )
+        return pd.DataFrame(rows)
+
+    tasks = []
+    assigns = {"baseline": context.abc_assignment, "optimized": context.urgency_assignment}
     for level in levels:
-        orders, order_lines = _orders_at(level)
         for scenario in SCENARIOS:
             for rep in range(n_replications):
-                kpis = run_scenario(
-                    context,
-                    scenario,
-                    seed_offset=rep * CONFIG.experiment.replication_seed_offset,
-                    orders=orders,
-                    order_lines=order_lines,
-                ).kpis
-                rows.append(
+                tasks.append(
                     {
                         "orders_per_day": level,
                         "scenario": scenario,
                         "replication": rep,
-                        "on_time_rate": kpis["on_time_rate"],
-                        "picker_utilisation": kpis.get("picker_utilisation", float("nan")),
-                        "orders_measured": kpis["orders_measured"],
+                        "slot_assignment": assigns[scenario],
+                        "window_start_day": int(context.window_start_day),
                     }
                 )
-        summary = (
-            pd.DataFrame(rows)
-            .query("orders_per_day == @level")
-            .groupby("scenario")["on_time_rate"]
-            .mean()
-        )
-        print(
-            f"  {level:>4} orders/day   "
-            + "   ".join(f"{s} {v:.4f}" for s, v in summary.items())
-        )
+    rows = run_tasks(
+        _load_worker, tasks, max_workers=max_workers, init_fn=init_worker_tables
+    )
     return pd.DataFrame(rows)
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Load curve sweep.")
+    parser.add_argument("--workers", type=int, default=1, help="Parallel worker processes")
+    args = parser.parse_args(argv)
+
     pd.set_option("display.width", 160)
 
     context = load_or_build_context()
-    print("\nLoad sweep (catalog and slotting fixed; only arrival volume changes)\n")
-    raw = run_load_curve(context)
+    print(f"\nLoad sweep (workers={args.workers})\n")
+    raw = run_load_curve(context, max_workers=args.workers)
 
     table = (
         raw.groupby(["orders_per_day", "scenario"])
