@@ -47,6 +47,8 @@ STRINGS: dict[str, dict[str, str]] = {
     "tab_map": {"tr": "Optimizasyon Haritası", "en": "Optimization Map"},
     "tab_journey": {"tr": "Sipariş Yolculuğu", "en": "Order Journey"},
     "tab_putaway": {"tr": "Mal Kabul", "en": "Putaway"},
+    "tab_whatif": {"tr": "What-If & ROI", "en": "What-If & ROI"},
+    "tab_replay3d": {"tr": "3B Tekrar Oynatıcı", "en": "3D Replay"},
     "tab_results": {"tr": "Sonuçlar", "en": "Results"},
 
     # ---------------- overview ----------------
@@ -458,6 +460,44 @@ STRINGS: dict[str, dict[str, str]] = {
     },
     "orders_per_day": {"tr": "Sipariş / gün", "en": "Orders per day"},
     "on_time_rate": {"tr": "Zamanında sevk oranı", "en": "On-time rate"},
+    "rs_phase3_h": {
+        "tr": "Faz 3 derinlemesine analizler",
+        "en": "Phase 3 deep-dive studies",
+    },
+    "rs_phase3_help": {
+        "tr": "Yükleme ekibi taraması + çapraz eğitim, donmuş çok-haftalık tahmin ile "
+              "affinity yerleştirme ve ML-3 kalibrasyon / politika-içi test sonuçları.",
+        "en": "Loading crew sweep + cross-training, multi-week frozen forecast + "
+              "affinity slotting, and ML-3 calibration / on-policy ablation results.",
+    },
+    "wi_h": {"tr": "Canlı What-If Simülatörü ve ROI", "en": "Live What-If Simulator & ROI"},
+    "wi_intro": {
+        "tr": "Kısa bir pencere (5–14 gün) üzerinde kaynak ve politika ayarlarını değiştirip "
+              "taban politikayla eşleştirilmiş olarak karşılaştırın, ardından yıllık finansal "
+              "etkiyi hesaplayın.",
+        "en": "Adjust staffing and policy knobs over a fast 5–14 day evaluation slice "
+              "against a paired baseline, then translate service and throughput gains into "
+              "annualized financial ROI.",
+    },
+    "wi_run": {"tr": "Simülasyonu Çalıştır", "en": "Run What-If Simulation"},
+    "wi_roi_h": {"tr": "Yıllık Finansal Etki (ROI) Hesaplayıcısı", "en": "Annualized ROI Calculator"},
+    "wi_roi_help": {
+        "tr": "Hizmet seviyesi (kaçırılan kamyon azalışı), işgücü farkı ve aynı kadroyla "
+              "kazanılan eşdeğer kapasitenin yıllık finansal karşılığı.",
+        "en": "Annualized value from avoided missed-truck penalties, headcount delta, and "
+              "equivalent picker capacity unlocked at constant headcount.",
+    },
+    "r3d_h": {"tr": "3B Depo Tekrar Oynatıcısı", "en": "3D Warehouse Replay"},
+    "r3d_intro": {
+        "tr": "Olay günlüğünden üretilen çevrimdışı Three.js-benzeri 3B perspektif "
+              "oynatıcı. Orta çapraz koridordaki boşluk yalnızca görsel çizim yardımıdır; "
+              "tüm yürüme mesafeleri değiştirilmemiş simülasyon geometrisi üzerinde hesaplanır.",
+        "en": "Self-contained offline 3D perspective replay driven purely by the event log. "
+              "The middle cross-aisle gap is a visual aid only; all distances are computed "
+              "on the unmodified simulation geometry.",
+    },
+    "r3d_build_live": {"tr": "Canlı 1 Günlük 3B Tekrar Üret", "en": "Generate Live 1-Day 3D Replay"},
+    "r3d_download": {"tr": "replay.html İndir", "en": "Download replay.html"},
 }
 
 

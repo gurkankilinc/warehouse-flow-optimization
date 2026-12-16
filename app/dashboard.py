@@ -4,7 +4,7 @@ Run with::
 
     streamlit run app/dashboard.py
 
-Eight views, one per question the project answers:
+Ten views, one per question the project answers:
 
   Overview          what problem, what goal, what solution, what to do about it
   Warehouse         the facility in detail, and where the demand actually sits
@@ -13,7 +13,9 @@ Eight views, one per question the project answers:
   Journey           one order's physical trip through the building, animated
   Optimization Map  how every optimization layer maps onto the floor and flow
   Putaway           a pallet arrives — which slot, and why
-  Results           the measured evidence, including what did not work
+  What-If & ROI     live fast-slice simulator and annualized financial ROI
+  3D Replay         offline 3D perspective replay driven by the event log
+  Results           the measured evidence, including Phase 3 and what did not work
 
 Everything is read from artefacts the pipeline produced. The dashboard never
 trains a model: if the cache is missing it says which command to run rather than
@@ -53,6 +55,11 @@ from src.simulation.generate import load_dataset  # noqa: E402
 
 from app.i18n import LANGUAGES, t  # noqa: E402
 from app.svg_map import render_journey_svg  # noqa: E402
+from app.whatif import (  # noqa: E402
+    build_dashboard_replay_html,
+    compute_roi,
+    run_whatif_comparison,
+)
 from app.theme import (  # noqa: E402
     CSS,
     HEAT_CMAP,
@@ -1143,6 +1150,198 @@ def view_results(lang: str, tables, context):
         st.caption(t("rs_stress_help", lang))
         st.dataframe(stress.round(4), use_container_width=True, hide_index=True)
 
+    # ---------------- phase 3 deep-dive studies ----------------
+    phase3_tables = [
+        ("Yükleme darboğazı ve çapraz eğitim" if tr else "Loading crew sweep & cross-training", "loading_study.csv"),
+        ("Çok-haftalık donmuş tahmin backtesti" if tr else "Frozen multi-week slotting horizon backtest", "slotting_horizon_backtest.csv"),
+        ("Affinity (birlikte alım) yerleştirme" if tr else "Affinity (co-occurrence) slotting study", "slotting_study.csv"),
+        ("ML-3 çevrimdışı kalibrasyon & politika-içi" if tr else "ML-3 offline calibration & on-policy", "ml3_study_offline.csv"),
+        ("ML-3 uçtan uca triage karşılaştırması" if tr else "ML-3 end-to-end vs plain triage", "ml3_study_e2e.csv"),
+    ]
+    available_p3 = [(title, get_report(fname)) for title, fname in phase3_tables]
+    if any(df is not None for _, df in available_p3):
+        st.divider()
+        st.markdown(f"#### {t('rs_phase3_h', lang)}")
+        st.caption(t("rs_phase3_help", lang))
+        for title, df in available_p3:
+            if df is not None:
+                st.markdown(f"*{title}*")
+                st.dataframe(df.round(4), use_container_width=True, hide_index=True)
+
+
+@st.cache_data(show_spinner=False)
+def _cached_whatif(
+    n_pickers: int,
+    n_load_teams: int,
+    release_horizon_h: float,
+    staging_capacity: int,
+    slotting: str,
+    dispatch: str,
+    batching: str,
+    routing: str,
+    loading: str,
+    cross_train_loading: bool,
+    eval_days: int,
+):
+    tables = get_tables()
+    context = get_context()
+    return run_whatif_comparison(
+        tables,
+        context,
+        n_pickers=n_pickers,
+        n_load_teams=n_load_teams,
+        release_horizon_h=release_horizon_h,
+        staging_capacity=staging_capacity,
+        slotting=slotting,
+        dispatch=dispatch,
+        batching=batching,
+        routing=routing,
+        loading=loading,
+        cross_train_loading=cross_train_loading,
+        eval_days=eval_days,
+    )
+
+
+@st.cache_data(show_spinner=False)
+def _cached_replay_html(source: str, scenario: str, days: int):
+    tables = get_tables() if source == "live" else None
+    context = get_context() if source == "live" else None
+    return build_dashboard_replay_html(source=source, tables=tables, context=context, scenario=scenario, days=days)
+
+
+def view_whatif(lang: str, tables, context):
+    st.subheader(t("wi_h", lang))
+    st.markdown(t("wi_intro", lang))
+    tr = lang == "tr"
+
+    if context is None:
+        st.warning(t("artifacts_missing", lang))
+        return
+
+    c1, c2, c3, c4 = st.columns(4)
+    n_pickers = c1.slider("Toplayıcı sayısı" if tr else "Pickers", 2, 8, int(CONFIG.picking.n_pickers))
+    n_load_teams = c2.slider("Yükleme ekibi" if tr else "Load teams", 1, 4, int(CONFIG.truck.n_load_teams))
+    release_h = c3.slider("Dalga penceresi (sa)" if tr else "Release horizon (h)", 8.0, 36.0, float(CONFIG.policy.release_horizon_h), 2.0)
+    staging_cap = c4.slider("Staging kapasitesi" if tr else "Staging capacity", 150, 450, int(CONFIG.truck.staging_capacity_orders), 25)
+
+    p1, p2, p3, p4, p5 = st.columns(5)
+    slotting = p1.selectbox("Yerleştirme" if tr else "Slotting", ["urgency", "affinity_0.5", "abc"])
+    dispatch = p2.selectbox("Sevkiyat" if tr else "Dispatch", ["triage", "edd", "least_slack", "fifo"])
+    batching = p3.selectbox("Gruplama" if tr else "Batching", ["savings", "sequential"])
+    routing = p4.selectbox("Rota" if tr else "Routing", ["nn_2opt", "s_shape"])
+    loading = p5.selectbox("Yükleme" if tr else "Loading", ["triage", "fifo"])
+
+    opt1, opt2 = st.columns([1, 1])
+    cross_train = opt1.checkbox("Çapraz eğitim (rampa desteği)" if tr else "Cross-train pickers to assist dock", value=False)
+    eval_days = opt2.selectbox("Simülasyon penceresi (gün)" if tr else "Evaluation window (days)", [5, 7, 14], index=1)
+
+    if st.button(t("wi_run", lang), type="primary"):
+        with st.spinner("Simülasyon koşuyor..." if tr else "Running simulation..."):
+            st.session_state["whatif_res"] = _cached_whatif(
+                n_pickers, n_load_teams, release_h, staging_cap,
+                slotting, dispatch, batching, routing, loading, cross_train, eval_days,
+            )
+
+    res = st.session_state.get("whatif_res")
+    base_ot = 0.8632
+    opt_ot = 0.9758
+    if res is not None:
+        base_k = res["baseline"]
+        cust_k = res["custom"]
+        base_ot = float(base_k["on_time_rate"])
+        opt_ot = float(cust_k["on_time_rate"])
+
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric(
+            "Zamanında (Taban)" if tr else "On-time (Baseline)",
+            f"{base_ot:.2%}",
+        )
+        m2.metric(
+            "Zamanında (Özel)" if tr else "On-time (Custom)",
+            f"{opt_ot:.2%}",
+            f"{100 * (opt_ot - base_ot):+.2f} pp",
+        )
+        m3.metric(
+            "Mesafe / satır" if tr else "Distance / line",
+            f"{cust_k['distance_per_line_m']:.2f} m",
+            f"{cust_k['distance_per_line_m'] - base_k['distance_per_line_m']:+.2f} m",
+            delta_color="inverse",
+        )
+        m4.metric(
+            "Toplayıcı doluluğu" if tr else "Picker utilisation",
+            f"{cust_k.get('picker_utilisation', 0.0):.1%}",
+        )
+
+    st.divider()
+    st.markdown(f"#### {t('wi_roi_h', lang)}")
+    st.caption(t("wi_roi_help", lang))
+
+    r1, r2, r3, r4 = st.columns(4)
+    orders_day = r1.number_input("Sipariş / gün" if tr else "Orders / day", 50.0, 1000.0, float(CONFIG.demand.base_orders_per_day), 25.0)
+    sla_pen = r2.number_input("Geç sipariş SLA cezası ($)" if tr else "Late order penalty ($)", 1.0, 500.0, 25.0, 5.0)
+    hourly_wage = r3.number_input("Saatlik işçilik maliyeti ($)" if tr else "Hourly labor cost ($)", 5.0, 150.0, 22.0, 1.0)
+    cap_gain = r4.number_input("Kapasite kazancı (%)" if tr else "Throughput gain (%)", 0.0, 100.0, 43.0, 1.0)
+
+    roi = compute_roi(
+        orders_per_day=orders_day,
+        baseline_on_time=base_ot,
+        optimized_on_time=opt_ot,
+        late_penalty_per_order=sla_pen,
+        picker_hourly_cost=hourly_wage,
+        n_pickers_baseline=int(CONFIG.picking.n_pickers),
+        n_pickers_custom=n_pickers,
+        n_load_teams_baseline=int(CONFIG.truck.n_load_teams),
+        n_load_teams_custom=n_load_teams,
+        capacity_gain_pct=cap_gain,
+    )
+
+    rc1, rc2, rc3, rc4 = st.columns(4)
+    rc1.metric("Önlenen geç sipariş / yıl" if tr else "Avoided misses / yr", f"{roi['annual_misses_avoided']:,.0f}")
+    rc2.metric("Yıllık SLA tasarrufu" if tr else "Annual SLA savings", f"${roi['annual_sla_savings']:,.0f}")
+    rc3.metric("Net yıllık değer" if tr else "Net annual value", f"${roi['net_annual_value']:,.0f}")
+    rc4.metric(
+        "Eşdeğer kapasite değeri" if tr else "Unlocked capacity value",
+        f"${roi['capacity_avoided_labor_value']:,.0f}",
+        f"+{roi['equivalent_pickers_saved']:.2f} " + ("toplayıcı" if tr else "pickers"),
+    )
+
+
+def view_replay3d(lang: str, tables, context):
+    st.subheader(t("r3d_h", lang))
+    st.markdown(t("r3d_intro", lang))
+    tr = lang == "tr"
+
+    src_choice = st.radio(
+        "Kaynak" if tr else "Replay source",
+        options=["fixture", "live"],
+        format_func=lambda k: ("Örnek kontrat günü (replay_mini)" if tr else "Contract fixture (replay_mini)") if k == "fixture" else ("Canlı 1 günlük simülasyon" if tr else "Live 1-day simulation"),
+        horizontal=True,
+    )
+
+    if src_choice == "fixture":
+        html_str, bundle = _cached_replay_html("fixture", "fixture", 1)
+    else:
+        if context is None:
+            st.warning(t("artifacts_missing", lang))
+            return
+        scen = st.selectbox("Senaryo" if tr else "Scenario", ["optimized", "baseline"])
+        if st.button(t("r3d_build_live", lang), type="primary"):
+            with st.spinner("Olay günlüğü ve 3B tekrar üretiliyor..." if tr else "Building event log & 3D replay..."):
+                st.session_state["replay3d_live"] = _cached_replay_html("live", scen, 1)
+        live_pair = st.session_state.get("replay3d_live")
+        if live_pair is None:
+            st.info("Canlı tekrar için yukarıdaki düğmeye basın veya `replay_mini` örneğini seçin." if tr else "Click the button above to render a live 1-day replay, or switch to the contract fixture.")
+            return
+        html_str, bundle = live_pair
+
+    components.html(html_str, height=680, scrolling=False)
+    st.download_button(
+        t("r3d_download", lang),
+        data=html_str.encode("utf-8"),
+        file_name="warehouse_replay_3d.html",
+        mime="text/html",
+    )
+
 
 # ----------------------------------------------------------------------
 
@@ -1200,11 +1399,14 @@ def main():
         t("tab_journey", lang),
         t("tab_map", lang),
         t("tab_putaway", lang),
+        t("tab_whatif", lang),
+        t("tab_replay3d", lang),
         t("tab_results", lang),
     ])
     views = (
         view_overview, view_warehouse, view_placement, view_evacuation,
-        view_journey, view_optimization_map, view_putaway, view_results,
+        view_journey, view_optimization_map, view_putaway,
+        view_whatif, view_replay3d, view_results,
     )
     for tab, view in zip(tabs, views):
         with tab:

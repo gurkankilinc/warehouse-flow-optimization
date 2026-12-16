@@ -16,6 +16,7 @@ __all__ = [
     "GEOMETRY_NOTE",
     "build_replay_bundle",
     "write_replay_json",
+    "render_replay_html",
     "export_replay_html",
 ]
 
@@ -213,13 +214,12 @@ def write_replay_json(bundle: dict[str, Any], path: Path | str) -> Path:
     return out
 
 
-def export_replay_html(
+def render_replay_html(
     bundle: dict[str, Any],
-    output_path: Path | str,
     *,
     template_path: Path | str | None = None,
-) -> Path:
-    """Write a self-contained single-file 3D replay HTML viewer (no network required)."""
+) -> str:
+    """Render a self-contained single-file 3D replay HTML document as a string."""
     tpl_path = Path(template_path) if template_path is not None else _VIEWER_TEMPLATE
     template = tpl_path.read_text(encoding="utf-8")
     if _BUNDLE_PLACEHOLDER not in template:
@@ -228,8 +228,17 @@ def export_replay_html(
     payload = json.dumps(bundle, sort_keys=True, separators=(",", ":")).replace(
         "</", "<\\/"
     )
-    rendered = template.replace(_BUNDLE_PLACEHOLDER, payload, 1)
+    return template.replace(_BUNDLE_PLACEHOLDER, payload, 1)
 
+
+def export_replay_html(
+    bundle: dict[str, Any],
+    output_path: Path | str,
+    *,
+    template_path: Path | str | None = None,
+) -> Path:
+    """Write a self-contained single-file 3D replay HTML viewer (no network required)."""
+    rendered = render_replay_html(bundle, template_path=template_path)
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(rendered, encoding="utf-8")
