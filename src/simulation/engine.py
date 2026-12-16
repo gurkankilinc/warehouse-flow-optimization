@@ -30,6 +30,7 @@ re-derive the generator.
 from __future__ import annotations
 
 from collections import Counter
+import importlib
 import math
 from dataclasses import dataclass, field
 from typing import Callable
@@ -64,6 +65,31 @@ ROUTING_RULES: dict[str, Callable] = {
 }
 
 
+def _resolve_routing_fn(name: str) -> Callable:
+    """Resolve a routing rule from ``ROUTING_RULES`` or ``src.policies.routing``."""
+    fn = ROUTING_RULES.get(name)
+    if fn is not None:
+        return fn
+    mod = importlib.import_module("src.policies.routing")
+    fn = getattr(mod, f"route_{name}", None)
+    if callable(fn):
+        return fn
+    raise KeyError(name)
+
+
+class _ZoneOrderView:
+    """Per-picker view exposing only remaining lines within the picker's zone."""
+
+    __slots__ = ("_order", "remaining")
+
+    def __init__(self, order: "PendingOrder", remaining: list[int]) -> None:
+        self._order = order
+        self.remaining = remaining
+
+    def __getattr__(self, name: str):
+        return getattr(self._order, name)
+
+
 # ----------------------------------------------------------------------
 # Inputs
 # ----------------------------------------------------------------------
@@ -85,6 +111,14 @@ class Policies:
     pick_time_model: object | None = None  # .predict(DataFrame) -> seconds
     risk_model: object | None = None       # .predict_proba(DataFrame) -> P(miss)
     name: str = "baseline"
+    wave_schedule_h: tuple[float, ...] | None = None
+    zone_picking: bool = False
+    n_zones: int = 2
+    zone_consolidation_s: float = 45.0
+    shared_putaway_labor: bool = False
+    replenishment_enabled: bool = False
+    pick_face_capacity_units: float = 80.0
+    replenishment_time_s: float = 120.0
 
 
 @dataclass
@@ -214,7 +248,42 @@ def run_simulation(
 
     dispatch_fn = DISPATCH_RULES[policies.dispatch]
     batching_fn = BATCHING_RULES[policies.batching]
-    routing_fn = ROUTING_RULES[policies.routing]
+    routing_fn = _resolve_routing_fn(policies.routing)
+
+    effective_n_zones = 1
+    slot_zone: np.ndarray | None = None
+    if policies.zone_picking:
+        unique_aisles = np.sort(np.unique(slot_aisle))
+        n_aisles = max(int(unique_aisles.size), 1)
+        effective_n_zones = max(1, min(int(policies.n_zones), n_aisles))
+        aisle_to_zone: dict[int, int] = {}
+        for zid, grp in enumerate(np.array_split(unique_aisles, effective_n_zones)):
+            for a in grp:
+                aisle_to_zone[int(a)] = zid
+        slot_zone = np.array([aisle_to_zone[int(a)] for a in slot_aisle], dtype=int)
+
+    wave_hours = tuple(sorted(policies.wave_schedule_h)) if policies.wave_schedule_h else ()
+
+    def _last_wave_s(now_s: float) -> float:
+        day = math.floor(now_s / 86400.0)
+        best = (day - 1) * 86400.0 + wave_hours[-1] * 3600.0
+        for d in (day - 1, day):
+            base = d * 86400.0
+            for h in wave_hours:
+                t = base + h * 3600.0
+                if t <= now_s and t > best:
+                    best = t
+        return best
+
+    def _next_wave_s(created_s: float) -> float:
+        day = math.floor(created_s / 86400.0)
+        for d in (day, day + 1):
+            base = d * 86400.0
+            for h in wave_hours:
+                t = base + h * 3600.0
+                if t >= created_s:
+                    return t
+        return created_s
 
     # --- build order objects -------------------------------------------
     lines_by_order = {
@@ -246,7 +315,7 @@ def run_simulation(
             line_volume=line_volume,
             line_level=slot_level[line_slot],
             total_lines=len(line_slot),
-            line_sku=skus if event_log is not None else np.empty(0, dtype=object),
+            line_sku=skus if (event_log is not None or policies.replenishment_enabled) else np.empty(0, dtype=object),
             remaining=list(range(len(line_slot))),
         )
         all_orders.append(order)
@@ -302,6 +371,16 @@ def run_simulation(
     putaway_counter = {"n": 0}
     help_requests: list[dict] = []
     cross_train_records: list[tuple[float, float]] = []
+    staged_claimed: set[int] = set()
+    consolidation_times: list[float] = []
+    pending_putaways: list[tuple[object, float]] = []
+    shared_putaway_records: list[tuple[float, float, float]] = []
+    forward_stock: dict[str, float] = (
+        {sku: float(policies.pick_face_capacity_units) for sku in sku_to_slot}
+        if policies.replenishment_enabled
+        else {}
+    )
+    replenishment_times: list[float] = []
     free_doors = [door_bin_id(i) for i in range(truck_cfg.n_docks)] if event_log is not None else []
     free_loaders = [f"LT{i + 1:02d}" for i in range(truck_cfg.n_load_teams)] if event_log is not None else []
     free_putaway = [f"PA{i + 1:02d}" for i in range(picking_cfg.n_putaway_workers)] if event_log is not None else []
@@ -313,23 +392,44 @@ def run_simulation(
     # ---------------- tour construction ----------------
     release_horizon_s = policy_cfg.release_horizon_h * 3600.0
 
-    def build_tour(now_s: float):
+    def build_tour(now_s: float, picker_id: int | None = None):
         # Wave release: an order becomes pickable only once its truck is close.
         # Picking further ahead than this fills the staging lanes with work for
         # trucks that have not arrived, and starves the one that has.
-        ready = [
-            o
-            for o in pending_orders
-            if o.created_s <= now_s
-            and o.remaining
-            and o.deadline_s <= now_s + release_horizon_s
-        ]
-        if not ready:
-            return None
-        ordered = dispatch_fn(ready, now_s, policy_cfg)
-        tour = batching_fn(ordered, picking_cfg, policy_cfg, slot_aisle)
-        if not tour:
-            return None
+        cutoff_created_s = _last_wave_s(now_s) if wave_hours else now_s
+        if policies.zone_picking and picker_id is not None and slot_zone is not None:
+            picker_zone = picker_id % effective_n_zones
+            ready_views = []
+            for o in pending_orders:
+                if (
+                    o.created_s <= cutoff_created_s
+                    and o.remaining
+                    and o.deadline_s <= now_s + release_horizon_s
+                ):
+                    z_rem = [i for i in o.remaining if slot_zone[o.line_slot[i]] == picker_zone]
+                    if z_rem:
+                        ready_views.append(_ZoneOrderView(o, z_rem))
+            if not ready_views:
+                return None
+            ordered = dispatch_fn(ready_views, now_s, policy_cfg)
+            raw_tour = batching_fn(ordered, picking_cfg, policy_cfg, slot_aisle)
+            if not raw_tour:
+                return None
+            tour = [(v._order, line_idx) for v, line_idx in raw_tour]
+        else:
+            ready = [
+                o
+                for o in pending_orders
+                if o.created_s <= cutoff_created_s
+                and o.remaining
+                and o.deadline_s <= now_s + release_horizon_s
+            ]
+            if not ready:
+                return None
+            ordered = dispatch_fn(ready, now_s, policy_cfg)
+            tour = batching_fn(ordered, picking_cfg, policy_cfg, slot_aisle)
+            if not tour:
+                return None
         # Reserve the lines immediately so a second picker cannot claim them.
         for order, line_idx in tour:
             taken = set(line_idx)
@@ -407,7 +507,99 @@ def run_simulation(
                     cross_train_records.append((h_start, env.now))
                     continue
 
-            tour = build_tour(env.now)
+            if policies.shared_putaway_labor and pending_putaways:
+                now_s = env.now
+                cutoff_created_s = _last_wave_s(now_s) if wave_hours else now_s
+                picker_zone = (
+                    (picker_id % effective_n_zones)
+                    if (policies.zone_picking and slot_zone is not None)
+                    else None
+                )
+                urgent_exists = False
+                for o in pending_orders:
+                    if (
+                        o.created_s <= cutoff_created_s
+                        and o.remaining
+                        and o.deadline_s <= now_s + release_horizon_s
+                        and (o.deadline_s - now_s) <= 2.5 * 3600.0
+                    ):
+                        if picker_zone is None or any(
+                            slot_zone[o.line_slot[i]] == picker_zone for i in o.remaining
+                        ):
+                            urgent_exists = True
+                            break
+                if (not urgent_exists) or len(pending_putaways) >= 3:
+                    row, arrival_s = pending_putaways.pop(0)
+                    slot = sku_to_slot[row.sku_id]
+                    distance = 2.0 * float(slot_receiving[slot])
+                    pa_start = env.now
+                    pa_duration = (
+                        picking_cfg.setup_time_s
+                        + distance / picking_cfg.walking_speed_mps * congestion_at(pa_start)
+                        + picking_cfg.per_unit_time_s * float(row.units)
+                    )
+                    yield env.timeout(pa_duration)
+                    pa_end = env.now
+                    putaway_records.append(
+                        {
+                            "receipt_id": row.receipt_id,
+                            "sku_id": row.sku_id,
+                            "units": int(row.units),
+                            "arrival_s": arrival_s,
+                            "completed_s": pa_end,
+                            "distance_m": distance,
+                            "duration_s": pa_duration,
+                        }
+                    )
+                    shared_putaway_records.append((pa_start, pa_duration, pa_start - arrival_s))
+                    if event_log is not None:
+                        pa_n = putaway_counter["n"] + 1
+                        putaway_counter["n"] = pa_n
+                        pa_wo = f"PA{pa_n:06d}"
+                        picker_str = f"P{picker_id + 1:02d}"
+                        dst_bin = str(slot_ids[slot])
+                        t_task = pa_start + 0.5 * (pa_end - pa_start)
+                        event_log.emit(
+                            pa_start,
+                            "WO_STARTED",
+                            actor_kind="PICKER",
+                            actor_id=picker_str,
+                            inbound_id=row.receipt_id,
+                            wo_id=pa_wo,
+                            wo_type="PUTAWAY",
+                            extra={
+                                "stops": [dst_bin],
+                                "distance_m": round(distance, 3),
+                                "duration_s": round(pa_duration, 3),
+                            },
+                        )
+                        event_log.emit(
+                            t_task,
+                            "TASK_CONFIRMED",
+                            actor_kind="PICKER",
+                            actor_id=picker_str,
+                            inbound_id=row.receipt_id,
+                            wo_id=pa_wo,
+                            wt_id=f"{pa_wo}-001",
+                            wo_type="PUTAWAY",
+                            bin_id=RECEIVING_BIN_ID,
+                            dst_bin_id=dst_bin,
+                            product_id=row.sku_id,
+                            qty=int(row.units),
+                            derived=True,
+                        )
+                        event_log.emit(
+                            pa_end,
+                            "WO_FINISHED",
+                            actor_kind="PICKER",
+                            actor_id=picker_str,
+                            inbound_id=row.receipt_id,
+                            wo_id=pa_wo,
+                            wo_type="PUTAWAY",
+                        )
+                    continue
+
+            tour = build_tour(env.now, picker_id=picker_id)
             if tour is None:
                 yield env.timeout(_POLL_S)
                 continue
@@ -476,9 +668,38 @@ def run_simulation(
                     wo_type="PICK",
                 )
 
+            if policies.replenishment_enabled:
+                replen_needed = 0
+                cap_units = max(float(policies.pick_face_capacity_units), 1.0)
+                for order, line_idx in tour:
+                    for idx in line_idx:
+                        sku = str(order.line_sku[idx])
+                        units = float(order.line_units[idx])
+                        forward_stock[sku] = forward_stock.get(sku, cap_units) - units
+                        while forward_stock[sku] < 0.0:
+                            forward_stock[sku] += cap_units
+                            replen_needed += 1
+                            replenishment_times.append(env.now)
+                if replen_needed > 0:
+                    if policies.shared_putaway_labor:
+                        yield env.timeout(replen_needed * policies.replenishment_time_s)
+                    else:
+                        for _ in range(replen_needed):
+                            with putaway_crew.request() as req:
+                                yield req
+                                yield env.timeout(policies.replenishment_time_s)
+
             for order, _ in tour:
                 if order.remaining or order.staged_s is not None:
                     continue
+                if policies.zone_picking:
+                    if order.idx in staged_claimed:
+                        continue
+                    staged_claimed.add(order.idx)
+                    if order.tours_used > 1:
+                        consolidation_times.append(env.now)
+                        if policies.zone_consolidation_s > 0:
+                            yield env.timeout(policies.zone_consolidation_s)
                 # Dropping off needs room on the staging lanes. When the dock
                 # has backed up there is none, and the picker waits -- the
                 # loading operation reaching back and stalling picking.
@@ -511,7 +732,8 @@ def run_simulation(
                     order_id=order.order_id,
                     tu_id=str(truck_ids[order.original_truck_idx]),
                 )
-                release_s = max(order.created_s, order.deadline_s - release_horizon_s)
+                eff_created = _next_wave_s(order.created_s) if wave_hours else order.created_s
+                release_s = max(eff_created, order.deadline_s - release_horizon_s)
                 if release_s <= horizon_s:
                     event_log.emit(
                         release_s,
@@ -784,7 +1006,10 @@ def run_simulation(
             delay = arrival_s - env.now
             if delay > 0:
                 yield env.timeout(delay)
-            env.process(putaway_task(row, arrival_s))
+            if policies.shared_putaway_labor:
+                pending_putaways.append((row, arrival_s))
+            else:
+                env.process(putaway_task(row, arrival_s))
 
     def putaway_task(row, arrival_s: float):
         with putaway_crew.request() as req:
@@ -869,10 +1094,11 @@ def run_simulation(
         """
         while True:
             yield env.timeout(trace_interval_h * 3600.0)
+            cutoff_created_s = _last_wave_s(env.now) if wave_hours else env.now
             releasable = sum(
                 1
                 for o in pending_orders
-                if o.created_s <= env.now and o.deadline_s <= env.now + release_horizon_s
+                if o.created_s <= cutoff_created_s and o.deadline_s <= env.now + release_horizon_s
             )
             trace_records.append(
                 {
@@ -912,6 +1138,9 @@ def run_simulation(
         all_orders, tour_records, truck_records, putaway_records, snapshots,
         sim_cfg, picking_cfg, truck_cfg,
         cross_train_records=cross_train_records if policies.cross_train_loading else None,
+        replenishment_times=replenishment_times,
+        consolidation_times=consolidation_times,
+        shared_putaway_records=shared_putaway_records,
     )
     result.trace = pd.DataFrame(trace_records)
     return result
@@ -1087,6 +1316,9 @@ def _collect_results(
     picking_cfg: PickingConfig,
     truck_cfg: TruckConfig,
     cross_train_records: list[tuple[float, float]] | None = None,
+    replenishment_times: list[float] | None = None,
+    consolidation_times: list[float] | None = None,
+    shared_putaway_records: list[tuple[float, float, float]] | None = None,
 ) -> SimulationResult:
     orders_df = pd.DataFrame(
         [
@@ -1156,6 +1388,9 @@ def _collect_results(
     kpis = _compute_kpis(
         orders_df, tours_df, trucks_df, putaway_df, sim_cfg, picking_cfg, truck_cfg,
         cross_train_records=cross_train_records,
+        replenishment_times=replenishment_times,
+        consolidation_times=consolidation_times,
+        shared_putaway_records=shared_putaway_records,
     )
     return SimulationResult(
         orders_df, tours_df, trucks_df, putaway_df, kpis, risk_snapshots
@@ -1171,6 +1406,9 @@ def _compute_kpis(
     picking_cfg: PickingConfig,
     truck_cfg: TruckConfig,
     cross_train_records: list[tuple[float, float]] | None = None,
+    replenishment_times: list[float] | None = None,
+    consolidation_times: list[float] | None = None,
+    shared_putaway_records: list[tuple[float, float, float]] | None = None,
 ) -> dict:
     m = orders_df[orders_df["in_measurement_window"]]
     warmup_s = sim_cfg.measure_start_s
@@ -1264,5 +1502,29 @@ def _compute_kpis(
         ]
         kpis["cross_train_helps"] = int(len(measured))
         kpis["cross_train_picker_h"] = float(sum(e - s for s, e in measured) / 3600.0)
+
+    rep_measured = (
+        [t for t in replenishment_times if warmup_s <= t <= end_s]
+        if replenishment_times
+        else []
+    )
+    cons_measured = (
+        [t for t in consolidation_times if warmup_s <= t <= end_s]
+        if consolidation_times
+        else []
+    )
+    pa_measured = (
+        [(s, d, w) for s, d, w in shared_putaway_records if warmup_s <= s <= end_s]
+        if shared_putaway_records
+        else []
+    )
+    kpis["replenishment_tasks"] = int(len(rep_measured))
+    kpis["consolidation_events"] = int(len(cons_measured))
+    kpis["shared_putaway_hours"] = float(sum(d for _, d, _ in pa_measured) / 3600.0)
+    kpis["putaway_wait_mean_s"] = (
+        float(sum(w for _, _, w in pa_measured) / len(pa_measured))
+        if pa_measured
+        else 0.0
+    )
 
     return kpis
