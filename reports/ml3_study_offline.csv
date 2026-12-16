@@ -1,0 +1,7 @@
+variant,policy_source,calibration,extended_features,roc_auc_pooled,roc_auc_within,average_precision,brier,slack_brier,positive_rate
+offpolicy_raw,off_policy,none,False,0.880943,0.894779,0.41402,0.124584,0.080019,0.088158
+offpolicy_isotonic,off_policy,isotonic,False,0.8802,0.891256,0.379817,0.127104,0.080019,0.088158
+offpolicy_sigmoid,off_policy,sigmoid,False,0.880943,0.894779,0.41402,0.132859,0.080019,0.088158
+onpolicy_raw,on_policy,none,True,0.958201,0.949473,0.589425,0.023507,0.025963,0.035266
+onpolicy_isotonic,on_policy,isotonic,True,0.955602,0.944817,0.532934,0.023045,0.025963,0.035266
+onpolicy_sigmoid,on_policy,sigmoid,True,0.958201,0.949473,0.589425,0.024389,0.025963,0.035266
