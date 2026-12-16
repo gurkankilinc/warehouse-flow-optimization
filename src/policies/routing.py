@@ -19,11 +19,21 @@ travel model, so the comparison between them is apples to apples.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 import numpy as np
 
 from src.utils.geometry import tour_length, travel_distance_matrix
 
-__all__ = ["build_distance_matrix", "route_s_shape", "route_nn_2opt", "two_opt"]
+__all__ = [
+    "build_distance_matrix",
+    "route_s_shape",
+    "route_nn_2opt",
+    "route_nn_or_opt",
+    "route_congestion_aware",
+    "two_opt",
+    "or_opt",
+]
 
 
 def build_distance_matrix(
@@ -62,20 +72,9 @@ def route_s_shape(
     return seq - 1, tour_length(seq, dist)
 
 
-def route_nn_2opt(
-    stop_x: np.ndarray, stop_y: np.ndarray, dock_x: float = 0.0, cross_aisle_ys=None
-) -> tuple[np.ndarray, float]:
-    """Nearest-neighbour construction improved by 2-opt."""
-    n = len(stop_x)
-    if n == 0:
-        return np.array([], dtype=int), 0.0
-    if n == 1:
-        dist = build_distance_matrix(stop_x, stop_y, dock_x, cross_aisle_ys)
-        return np.array([0]), tour_length(np.array([1]), dist)
-
-    dist = build_distance_matrix(stop_x, stop_y, dock_x, cross_aisle_ys)
-
-    # --- nearest neighbour from the dock ------------------------------
+def _nearest_neighbour(dist: np.ndarray) -> np.ndarray:
+    """Construct an initial 1-based stop sequence greedily from depot 0."""
+    n = dist.shape[0] - 1
     unvisited = set(range(1, n + 1))
     current = 0
     seq: list[int] = []
@@ -84,8 +83,92 @@ def route_nn_2opt(
         seq.append(nxt)
         unvisited.remove(nxt)
         current = nxt
+    return np.asarray(seq, dtype=int)
 
-    improved_seq = two_opt(np.asarray(seq, dtype=int), dist)
+
+def route_nn_2opt(
+    stop_x: np.ndarray, stop_y: np.ndarray, dock_x: float = 0.0, cross_aisle_ys=None
+) -> tuple[np.ndarray, float]:
+    """Nearest-neighbour construction improved by 2-opt."""
+    n = len(stop_x)
+    if n == 0:
+        return np.array([], dtype=int), 0.0
+    dist = build_distance_matrix(stop_x, stop_y, dock_x, cross_aisle_ys)
+    if n == 1:
+        return np.array([0]), tour_length(np.array([1]), dist)
+
+    seq = _nearest_neighbour(dist)
+    improved_seq = two_opt(seq, dist)
+    return improved_seq - 1, tour_length(improved_seq, dist)
+
+
+def route_nn_or_opt(
+    stop_x: np.ndarray, stop_y: np.ndarray, dock_x: float = 0.0, cross_aisle_ys=None
+) -> tuple[np.ndarray, float]:
+    """Nearest-neighbour construction improved by 2-opt and Or-opt."""
+    n = len(stop_x)
+    if n == 0:
+        return np.array([], dtype=int), 0.0
+    dist = build_distance_matrix(stop_x, stop_y, dock_x, cross_aisle_ys)
+    if n == 1:
+        return np.array([0]), tour_length(np.array([1]), dist)
+
+    seq = _nearest_neighbour(dist)
+    improved_seq = or_opt(two_opt(seq, dist), dist)
+    return improved_seq - 1, tour_length(improved_seq, dist)
+
+
+def _resolve_congestion_multipliers(
+    stop_x: np.ndarray, aisle_congestion: Mapping[float, float] | np.ndarray
+) -> np.ndarray:
+    """Resolve per-stop congestion multipliers (>= 1.0) from a mapping or array."""
+    n = len(stop_x)
+    if isinstance(aisle_congestion, Mapping):
+        mult = np.ones(n, dtype=float)
+        if not aisle_congestion:
+            return mult
+        keys = list(aisle_congestion.keys())
+        for idx, x in enumerate(stop_x):
+            fx = float(x)
+            rx = round(fx, 3)
+            if rx in aisle_congestion:
+                val = aisle_congestion[rx]
+            elif fx in aisle_congestion:
+                val = aisle_congestion[fx]
+            else:
+                nearest = min(keys, key=lambda k: abs(float(k) - fx))
+                val = aisle_congestion[nearest] if abs(float(nearest) - fx) < 0.5 else 1.0
+            mult[idx] = max(1.0, float(val))
+        return mult
+
+    arr = np.asarray(aisle_congestion, dtype=float)
+    if arr.shape != (n,):
+        raise ValueError(f"aisle_congestion array must have shape ({n},), got {arr.shape}")
+    return np.maximum(arr, 1.0)
+
+
+def route_congestion_aware(
+    stop_x: np.ndarray,
+    stop_y: np.ndarray,
+    dock_x: float = 0.0,
+    cross_aisle_ys=None,
+    aisle_congestion: Mapping[float, float] | np.ndarray | None = None,
+) -> tuple[np.ndarray, float]:
+    """Optimise tour order against congestion-weighted cost, reporting physical meters."""
+    n = len(stop_x)
+    if aisle_congestion is None or n == 0:
+        return route_nn_2opt(stop_x, stop_y, dock_x, cross_aisle_ys)
+
+    dist = build_distance_matrix(stop_x, stop_y, dock_x, cross_aisle_ys)
+    if n == 1:
+        return np.array([0]), tour_length(np.array([1]), dist)
+
+    mult = _resolve_congestion_multipliers(np.asarray(stop_x, dtype=float), aisle_congestion)
+    mult_full = np.concatenate([[1.0], mult])
+    eff_dist = dist * 0.5 * (mult_full[:, None] + mult_full[None, :])
+
+    seq = _nearest_neighbour(eff_dist)
+    improved_seq = or_opt(two_opt(seq, eff_dist), eff_dist)
     return improved_seq - 1, tour_length(improved_seq, dist)
 
 
@@ -131,5 +214,61 @@ def two_opt(seq: np.ndarray, dist: np.ndarray, *, max_moves: int | None = None) 
         if delta[i, j] >= -1e-9:
             break
         seq[i : j + 1] = seq[i : j + 1][::-1]
+
+    return seq
+
+
+def or_opt(seq: np.ndarray, dist: np.ndarray, *, max_moves: int | None = None) -> np.ndarray:
+    """Relocate contiguous stop chains of length 1, 2, or 3 while shortening the tour.
+
+    Index 0 of ``dist`` is the depot and never moves; ``seq`` holds 1-based
+    stop indices. Best-improvement is applied per pass until no strictly
+    improving move (``delta < -1e-9``) exists or ``max_moves`` is reached.
+    """
+    seq = np.asarray(seq, dtype=int).copy()
+    n = seq.size
+    if n < 2:
+        return seq
+
+    max_moves = max_moves if max_moves is not None else 4 * n + 50
+    if max_moves <= 0:
+        return seq
+
+    for _ in range(max_moves):
+        path = np.concatenate([[0], seq, [0]])
+        best_delta = -1e-9
+        best_move: tuple[int, int, int] | None = None
+
+        for k in (1, 2, 3):
+            if n < k + 1:
+                continue
+            m = n - k
+            for i in range(m + 1):
+                u = int(path[i])
+                v = int(path[i + k + 1])
+                a = int(path[i + 1])
+                b = int(path[i + k])
+                remove_delta = float(dist[u, v] - dist[u, a] - dist[b, v])
+
+                rem = np.concatenate([seq[:i], seq[i + k :]])
+                rem_path = np.concatenate([[0], rem, [0]])
+                insert_deltas = (
+                    dist[rem_path[:-1], a]
+                    + dist[b, rem_path[1:]]
+                    - dist[rem_path[:-1], rem_path[1:]]
+                )
+                insert_deltas[i] = np.inf  # reinserting at original position is a no-op
+                p = int(np.argmin(insert_deltas))
+                total_delta = remove_delta + float(insert_deltas[p])
+                if total_delta < best_delta:
+                    best_delta = total_delta
+                    best_move = (k, i, p)
+
+        if best_move is None:
+            break
+        k, i, p = best_move
+        chain = seq[i : i + k].copy()
+        rem = np.concatenate([seq[:i], seq[i + k :]])
+        seq = np.concatenate([rem[:p], chain, rem[p:]])
 
     return seq
