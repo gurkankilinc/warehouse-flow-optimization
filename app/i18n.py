@@ -48,6 +48,7 @@ STRINGS: dict[str, dict[str, str]] = {
     "tab_journey": {"tr": "Sipariş Yolculuğu", "en": "Order Journey"},
     "tab_putaway": {"tr": "Mal Kabul", "en": "Putaway"},
     "tab_whatif": {"tr": "What-If & ROI", "en": "What-If & ROI"},
+    "tab_erp": {"tr": "Canlı ERP Yükle", "en": "ERP Upload"},
     "tab_replay3d": {"tr": "3B Tekrar Oynatıcı", "en": "3D Replay"},
     "tab_results": {"tr": "Sonuçlar", "en": "Results"},
 
@@ -498,6 +499,45 @@ STRINGS: dict[str, dict[str, str]] = {
     },
     "r3d_build_live": {"tr": "Canlı 1 Günlük 3B Tekrar Üret", "en": "Generate Live 1-Day 3D Replay"},
     "r3d_download": {"tr": "replay.html İndir", "en": "Download replay.html"},
+    "rs_phase5_h": {
+        "tr": "Faz 5 operasyonel gerçekçilik ve rotalama analizleri",
+        "en": "Phase 5 operational realism & routing studies",
+    },
+    "rs_phase5_help": {
+        "tr": "Or-opt / tıkanıklık farkındalıklı rotalama kıyaslaması, maliyetli kayan "
+              "yeniden yerleştirme (re-slotting), planlı dalga salınımı, bölge toplama, "
+              "paylaşımlı mal kabul işgücü ve raf ikmali deneyleri.",
+        "en": "Or-opt / congestion-aware routing benchmark, costed rolling re-slotting, "
+              "planned wave schedules, zone picking, shared putaway labor, and reserve "
+              "replenishment studies.",
+    },
+    "erp_h": {"tr": "Canlı ERP / WMS Veri Yükleme ve Optimizasyon", "en": "Live ERP / WMS Upload & Optimization"},
+    "erp_intro": {
+        "tr": "ERP/WMS şemasına uygun 7 CSV dosyasını (veya ZIP paketini) yükleyin; sistem "
+              "şema doğrulamasını yapar, optimize raf yerleştirme + sevkiyat politikasını "
+              "çalıştırır ve yeni görev belgeleri ile 3B dijital ikiz tekrarını üretir.",
+        "en": "Upload your 7 ERP/WMS CSV tables (or a ZIP archive); the engine validates the "
+              "schema, runs paired baseline vs optimised simulation, and produces downloadable "
+              "ERP documents plus an offline 3D replay.",
+    },
+    "erp_dl_template": {"tr": "Örnek ERP ZIP Şablonunu İndir", "en": "Download Sample ERP Template (ZIP)"},
+    "erp_uploader": {
+        "tr": "ERP ZIP paketi veya CSV tabloları yükleyin",
+        "en": "Upload ERP ZIP archive or CSV tables",
+    },
+    "erp_mapping_uploader": {
+        "tr": "İsteğe bağlı kolon eşleme dosyası (mapping.yaml / .json)",
+        "en": "Optional column mapping file (mapping.yaml / .json)",
+    },
+    "erp_missing": {"tr": "Eksik zorunlu ERP tabloları:", "en": "Missing required ERP tables:"},
+    "erp_valid_ok": {"tr": "Şema doğrulaması tamamlandı.", "en": "Schema validation passed."},
+    "erp_rejects_h": {"tr": "Reddedilen / filtrelenen satırlar", "en": "Rejected / filtered rows"},
+    "erp_run_btn": {"tr": "ERP Akışını Optimize Et", "en": "Optimize Imported ERP Data"},
+    "erp_summary_h": {"tr": "Taban vs Optimize Sonuçlar", "en": "Baseline vs Optimised Results"},
+    "erp_reloc_metric": {"tr": "Önerilen raf yer değişikliği", "en": "Recommended slot relocations"},
+    "erp_dl_export": {"tr": "Optimize ERP Çıktılarını İndir (ZIP)", "en": "Download Optimised ERP Outputs (ZIP)"},
+    "erp_replay_h": {"tr": "İçe Aktarılan Verinin 3B Tekrarı", "en": "3D Replay of Imported Operations"},
+    "erp_slotting_preview_h": {"tr": "Önerilen yeni raf atamaları (ilk 50)", "en": "Recommended slot assignments (top 50)"},
 }
 
 

@@ -4,7 +4,7 @@ Run with::
 
     streamlit run app/dashboard.py
 
-Ten views, one per question the project answers:
+Eleven views, one per question the project answers:
 
   Overview          what problem, what goal, what solution, what to do about it
   Warehouse         the facility in detail, and where the demand actually sits
@@ -14,8 +14,9 @@ Ten views, one per question the project answers:
   Optimization Map  how every optimization layer maps onto the floor and flow
   Putaway           a pallet arrives — which slot, and why
   What-If & ROI     live fast-slice simulator and annualized financial ROI
+  ERP Upload        upload ERP CSVs/ZIP, validate schema, optimize & export
   3D Replay         offline 3D perspective replay driven by the event log
-  Results           the measured evidence, including Phase 3 and what did not work
+  Results           the measured evidence, including Phases 3–5 and what did not work
 
 Everything is read from artefacts the pipeline produced. The dashboard never
 trains a model: if the cache is missing it says which command to run rather than
@@ -53,6 +54,11 @@ from src.policies.routing import build_distance_matrix, route_nn_2opt, route_s_s
 from src.policies.slotting import abc_xyz_classes  # noqa: E402
 from src.simulation.generate import load_dataset  # noqa: E402
 
+from app.erp_workflow import (
+    build_erp_template_zip,
+    load_erp_uploads,
+    run_erp_optimization_pipeline,
+)
 from app.i18n import LANGUAGES, t  # noqa: E402
 from app.svg_map import render_journey_svg  # noqa: E402
 from app.whatif import (  # noqa: E402
@@ -1168,6 +1174,22 @@ def view_results(lang: str, tables, context):
                 st.markdown(f"*{title}*")
                 st.dataframe(df.round(4), use_container_width=True, hide_index=True)
 
+    # ---------------- phase 5 operational realism studies ----------------
+    phase5_tables = [
+        ("Rotalama kıyaslaması (Or-opt & tıkanıklık)" if tr else "Routing benchmark (Or-opt & congestion-aware)", "routing_benchmark.csv"),
+        ("Maliyetli kayan yeniden yerleştirme (re-slotting)" if tr else "Costed rolling re-slotting study", "reslotting_study.csv"),
+        ("Dalga, bölge toplama, paylaşımlı işgücü ve ikmal" if tr else "Waves, zone picking, shared labor & replenishment", "operations_study.csv"),
+    ]
+    available_p5 = [(title, get_report(fname)) for title, fname in phase5_tables]
+    if any(df is not None for _, df in available_p5):
+        st.divider()
+        st.markdown(f"#### {t('rs_phase5_h', lang)}")
+        st.caption(t("rs_phase5_help", lang))
+        for title, df in available_p5:
+            if df is not None:
+                st.markdown(f"*{title}*")
+                st.dataframe(df.round(4), use_container_width=True, hide_index=True)
+
 
 @st.cache_data(show_spinner=False)
 def _cached_whatif(
@@ -1181,6 +1203,10 @@ def _cached_whatif(
     routing: str,
     loading: str,
     cross_train_loading: bool,
+    use_planned_waves: bool,
+    zone_picking: bool,
+    shared_putaway_labor: bool,
+    replenishment_enabled: bool,
     eval_days: int,
 ):
     tables = get_tables()
@@ -1198,6 +1224,10 @@ def _cached_whatif(
         routing=routing,
         loading=loading,
         cross_train_loading=cross_train_loading,
+        wave_schedule_h=(6.0, 10.0, 14.0, 18.0) if use_planned_waves else None,
+        zone_picking=zone_picking,
+        shared_putaway_labor=shared_putaway_labor,
+        replenishment_enabled=replenishment_enabled,
         eval_days=eval_days,
     )
 
@@ -1228,18 +1258,26 @@ def view_whatif(lang: str, tables, context):
     slotting = p1.selectbox("Yerleştirme" if tr else "Slotting", ["urgency", "affinity_0.5", "abc"])
     dispatch = p2.selectbox("Sevkiyat" if tr else "Dispatch", ["triage", "edd", "least_slack", "fifo"])
     batching = p3.selectbox("Gruplama" if tr else "Batching", ["savings", "sequential"])
-    routing = p4.selectbox("Rota" if tr else "Routing", ["nn_2opt", "s_shape"])
+    routing = p4.selectbox("Rota" if tr else "Routing", ["nn_2opt", "nn_or_opt", "s_shape"])
     loading = p5.selectbox("Yükleme" if tr else "Loading", ["triage", "fifo"])
 
     opt1, opt2 = st.columns([1, 1])
     cross_train = opt1.checkbox("Çapraz eğitim (rampa desteği)" if tr else "Cross-train pickers to assist dock", value=False)
     eval_days = opt2.selectbox("Simülasyon penceresi (gün)" if tr else "Evaluation window (days)", [5, 7, 14], index=1)
 
+    with st.expander("Faz 5 operasyonel gerçekçilik ayarları" if tr else "Phase 5 operational realism options"):
+        o1, o2, o3, o4 = st.columns(4)
+        use_planned_waves = o1.checkbox("4× planlı dalga salınımı" if tr else "4x planned waves", value=False)
+        zone_picking = o2.checkbox("2-bölge toplama" if tr else "2-zone picking", value=False)
+        shared_labor = o3.checkbox("Paylaşımlı mal kabul işgücü" if tr else "Shared putaway labor", value=False)
+        replenishment = o4.checkbox("Raf ikmali (replenishment)" if tr else "Reserve replenishment", value=False)
+
     if st.button(t("wi_run", lang), type="primary"):
         with st.spinner("Simülasyon koşuyor..." if tr else "Running simulation..."):
             st.session_state["whatif_res"] = _cached_whatif(
                 n_pickers, n_load_teams, release_h, staging_cap,
-                slotting, dispatch, batching, routing, loading, cross_train, eval_days,
+                slotting, dispatch, batching, routing, loading, cross_train,
+                use_planned_waves, zone_picking, shared_labor, replenishment, eval_days,
             )
 
     res = st.session_state.get("whatif_res")
@@ -1343,6 +1381,104 @@ def view_replay3d(lang: str, tables, context):
     )
 
 
+def view_erp_upload(lang: str, tables, context):
+    st.subheader(t("erp_h", lang))
+    st.markdown(t("erp_intro", lang))
+    tr = lang == "tr"
+
+    template_bytes = build_erp_template_zip()
+    st.download_button(
+        t("erp_dl_template", lang),
+        data=template_bytes,
+        file_name="erp_sample_template.zip",
+        mime="application/zip",
+    )
+
+    u1, u2 = st.columns([2, 1])
+    uploaded_files = u1.file_uploader(
+        t("erp_uploader", lang),
+        type=["zip", "csv"],
+        accept_multiple_files=True,
+    )
+    mapping_file = u2.file_uploader(
+        t("erp_mapping_uploader", lang),
+        type=["yaml", "yml", "json"],
+        accept_multiple_files=False,
+    )
+
+    if not uploaded_files:
+        return
+
+    file_map = {f.name: f.getvalue() for f in uploaded_files}
+    mapping_bytes = mapping_file.getvalue() if mapping_file is not None else None
+    loaded = load_erp_uploads(file_map, mapping_bytes=mapping_bytes)
+
+    if loaded["missing_tables"]:
+        st.error(f"{t('erp_missing', lang)} {', '.join(loaded['missing_tables'])}")
+        return
+
+    st.success(t("erp_valid_ok", lang))
+    counts_df = pd.DataFrame(
+        [{"table": k, "rows": v} for k, v in loaded["counts"].items()]
+    )
+    st.dataframe(counts_df, use_container_width=True, hide_index=True)
+
+    if loaded["rejects"]:
+        with st.expander(f"{t('erp_rejects_h', lang)} ({len(loaded['rejects'])})"):
+            st.dataframe(pd.DataFrame(loaded["rejects"]), use_container_width=True, hide_index=True)
+
+    e1, e2, e3, e4 = st.columns(4)
+    erp_dispatch = e1.selectbox("Sevkiyat (ERP)" if tr else "Dispatch (ERP)", ["triage", "edd", "fifo"])
+    erp_batching = e2.selectbox("Gruplama (ERP)" if tr else "Batching (ERP)", ["savings", "sequential"])
+    erp_routing = e3.selectbox("Rota (ERP)" if tr else "Routing (ERP)", ["nn_2opt", "nn_or_opt", "s_shape"])
+    erp_loading = e4.selectbox("Yükleme (ERP)" if tr else "Loading (ERP)", ["triage", "fifo"])
+
+    if st.button(t("erp_run_btn", lang), type="primary"):
+        with st.spinner("ERP optimizasyonu çalışıyor..." if tr else "Running ERP optimization pipeline..."):
+            st.session_state["erp_pipeline_res"] = run_erp_optimization_pipeline(
+                loaded["engine_frames"],
+                dispatch=erp_dispatch,
+                batching=erp_batching,
+                routing=erp_routing,
+                loading=erp_loading,
+            )
+
+    res = st.session_state.get("erp_pipeline_res")
+    if res is None:
+        return
+
+    st.markdown(f"#### {t('erp_summary_h', lang)}")
+    base_s = res["baseline_summary"]
+    opt_s = res["optimised_summary"]
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Zamanında (Taban)" if tr else "On-time (Baseline)", f"{base_s['on_time_rate']:.2%}")
+    m2.metric(
+        "Zamanında (Optimize)" if tr else "On-time (Optimised)",
+        f"{opt_s['on_time_rate']:.2%}",
+        f"{100 * (opt_s['on_time_rate'] - base_s['on_time_rate']):+.2f} pp",
+    )
+    m3.metric(
+        "Mesafe / satır" if tr else "Distance / line",
+        f"{opt_s['distance_per_line_m']:.2f} m",
+        f"{opt_s['distance_per_line_m'] - base_s['distance_per_line_m']:+.2f} m",
+        delta_color="inverse",
+    )
+    m4.metric(t("erp_reloc_metric", lang), str(res["n_relocations"]))
+
+    st.download_button(
+        t("erp_dl_export", lang),
+        data=res["erp_export_zip_bytes"],
+        file_name="erp_optimised_outputs.zip",
+        mime="application/zip",
+    )
+
+    with st.expander(t("erp_slotting_preview_h", lang)):
+        st.dataframe(res["new_slotting_df"].head(50), use_container_width=True, hide_index=True)
+
+    st.markdown(f"#### {t('erp_replay_h', lang)}")
+    components.html(res["replay_html"], height=620, scrolling=False)
+
+
 # ----------------------------------------------------------------------
 
 
@@ -1400,13 +1536,14 @@ def main():
         t("tab_map", lang),
         t("tab_putaway", lang),
         t("tab_whatif", lang),
+        t("tab_erp", lang),
         t("tab_replay3d", lang),
         t("tab_results", lang),
     ])
     views = (
         view_overview, view_warehouse, view_placement, view_evacuation,
         view_journey, view_optimization_map, view_putaway,
-        view_whatif, view_replay3d, view_results,
+        view_whatif, view_erp_upload, view_replay3d, view_results,
     )
     for tab, view in zip(tabs, views):
         with tab:
