@@ -28,6 +28,9 @@ isolates the scoring rule rather than the solver.
 
 from __future__ import annotations
 
+from collections import defaultdict
+from itertools import combinations
+
 import numpy as np
 import pandas as pd
 
@@ -37,6 +40,8 @@ __all__ = [
     "assign_slots",
     "abc_slotting",
     "urgency_slotting",
+    "build_cooccurrence",
+    "affinity_slotting",
     "abc_xyz_classes",
     "assignment_cost",
 ]
@@ -261,6 +266,206 @@ def urgency_slotting(
 
     scores = visits * (1.0 + policy_cfg.urgency_beta * share)
     return assign_slots(catalog, slots, scores, **kwargs)
+
+
+def build_cooccurrence(
+    orders: pd.DataFrame,
+    order_lines: pd.DataFrame,
+    *,
+    origin_h: float,
+    training_end_s: float,
+) -> dict[str, dict[str, float]]:
+    """Count pairwise SKU co-occurrences strictly within the training window.
+
+    Evaluation-period orders are excluded so affinity slotting sees only
+    historical co-order patterns available before the measured period.
+    """
+    created_s = (orders["created_h"] - origin_h) * 3600.0
+    train_ids = set(orders.loc[created_s < training_end_s, "order_id"].astype(str))
+    if not train_ids:
+        return {}
+
+    lines = order_lines[order_lines["order_id"].astype(str).isin(train_ids)]
+    counts: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
+    for _, grp in lines.groupby("order_id", sort=False):
+        skus = sorted(set(grp["sku_id"].astype(str)))
+        if len(skus) < 2:
+            continue
+        for a, b in combinations(skus, 2):
+            counts[a][b] += 1.0
+            counts[b][a] += 1.0
+    return {k: dict(v) for k, v in counts.items()}
+
+
+def affinity_slotting(
+    catalog: pd.DataFrame,
+    slots: pd.DataFrame,
+    scores: np.ndarray,
+    cooccurrence: dict[str, dict[str, float]],
+    *,
+    alpha: float = 0.5,
+) -> pd.DataFrame:
+    """Place co-ordered SKUs in the same aisles while keeping fast movers near the dock.
+
+    Solves independently inside each exclusive zone (chilled vs ambient), fills
+    aisles closest to the dock first using ``(1 - alpha) * score + alpha * affinity``,
+    and strictly preserves ground-level capacity for heavy SKUs.
+    """
+    if len(catalog) > len(slots):
+        raise ValueError(f"{len(catalog)} SKUs do not fit in {len(slots)} slots")
+
+    sku_ids = catalog["sku_id"].astype(str).to_numpy()
+    sku_to_idx = {sid: i for i, sid in enumerate(sku_ids)}
+    sku_cold = catalog["is_cold"].to_numpy(dtype=bool)
+    sku_heavy = catalog["is_heavy"].to_numpy(dtype=bool)
+    scores_arr = np.asarray(scores, dtype=float)
+
+    slot_cold = slots["is_cold"].to_numpy(dtype=bool)
+    slot_ground = slots["is_ground"].to_numpy(dtype=bool)
+    slot_aisle = slots["aisle"].to_numpy(dtype=int)
+    slot_dist = slots["dock_distance"].to_numpy(dtype=float)
+
+    # Index-based co-occurrence adjacency for fast inner loop.
+    adj: dict[int, list[tuple[int, float]]] = {}
+    for sid, nbrs in cooccurrence.items():
+        u = sku_to_idx.get(sid)
+        if u is None:
+            continue
+        pairs = [(sku_to_idx[k], float(w)) for k, w in nbrs.items() if k in sku_to_idx]
+        if pairs:
+            adj[u] = pairs
+
+    chosen = np.full(len(catalog), -1, dtype=int)
+
+    for zone_is_cold in (True, False):
+        zone_skus = np.flatnonzero(sku_cold == zone_is_cold)
+        zone_slots = np.flatnonzero(slot_cold == zone_is_cold)
+        if zone_skus.size == 0:
+            continue
+        if zone_skus.size > zone_slots.size:
+            zone = "chilled" if zone_is_cold else "ambient"
+            raise ValueError(
+                f"{zone} zone holds {zone_slots.size} slots but needs {zone_skus.size}"
+            )
+
+        # Order aisles in this zone by mean dock distance ascending.
+        aisles_in_zone = np.unique(slot_aisle[zone_slots])
+        aisle_groups: list[tuple[float, int, np.ndarray]] = []
+        for a in aisles_in_zone:
+            a_slots = zone_slots[slot_aisle[zone_slots] == a]
+            aisle_groups.append((float(slot_dist[a_slots].mean()), int(a), a_slots))
+        aisle_groups.sort(key=lambda item: (item[0], item[1]))
+
+        max_score = max(float(scores_arr[zone_skus].max()), 1e-9)
+        ranked_zone = zone_skus[np.argsort(-scores_arr[zone_skus], kind="stable")].tolist()
+        unassigned: set[int] = set(ranked_zone)
+        heavy_remaining = int(sku_heavy[zone_skus].sum())
+        free_ground = int(slot_ground[zone_slots].sum())
+
+        for _, _, a_slots in aisle_groups:
+            if not unassigned:
+                break
+            cap = min(len(a_slots), len(unassigned))
+            a_ground = int(slot_ground[a_slots].sum())
+            rem_ground_after = free_ground - a_ground
+            min_heavy_here = max(0, heavy_remaining - rem_ground_after)
+
+            aisle_skus: list[int] = []
+            aisle_heavy = 0
+            cooc_sum: dict[int, float] = defaultdict(float)
+
+            for step in range(cap):
+                slots_left = cap - step
+                must_heavy = (min_heavy_here - aisle_heavy) >= slots_left
+                allow_heavy = aisle_heavy < a_ground
+
+                def _feasible(u: int) -> bool:
+                    if u not in unassigned:
+                        return False
+                    is_h = bool(sku_heavy[u])
+                    if must_heavy and not is_h:
+                        return False
+                    if not allow_heavy and is_h:
+                        return False
+                    return True
+
+                # Seed with highest score, or blend score + aisle affinity once seeded.
+                top_cands: list[int] = []
+                for u in ranked_zone:
+                    if _feasible(u):
+                        top_cands.append(u)
+                        if len(top_cands) >= 40:
+                            break
+
+                if step == 0 or not cooc_sum or alpha <= 0.0:
+                    best_u = top_cands[0]
+                else:
+                    cand_set = set(top_cands)
+                    for u in cooc_sum:
+                        if _feasible(u):
+                            cand_set.add(u)
+                    max_c = max((cooc_sum.get(u, 0.0) for u in cand_set), default=0.0)
+                    best_u = max(
+                        cand_set,
+                        key=lambda u: (
+                            (1.0 - alpha) * (scores_arr[u] / max_score)
+                            + alpha * (cooc_sum.get(u, 0.0) / max_c if max_c > 0 else 0.0),
+                            scores_arr[u],
+                            -u,
+                        ),
+                    )
+
+                aisle_skus.append(best_u)
+                unassigned.remove(best_u)
+                if sku_heavy[best_u]:
+                    aisle_heavy += 1
+                    heavy_remaining -= 1
+                for nbr, w in adj.get(best_u, ()):
+                    if nbr in unassigned:
+                        cooc_sum[nbr] += w
+
+            free_ground -= a_ground
+
+            # Assign chosen SKUs to slots inside this aisle by dock_distance.
+            sub_slots = a_slots[np.argsort(slot_dist[a_slots], kind="stable")]
+            sub_skus = sorted(aisle_skus, key=lambda u: (-scores_arr[u], u))
+            sub_heavy_rem = sum(1 for u in sub_skus if sku_heavy[u])
+            sub_free_ground = int(slot_ground[sub_slots].sum())
+            taken = np.zeros(len(sub_slots), dtype=bool)
+            cursor = 0
+            for u in sub_skus:
+                needs_g = bool(sku_heavy[u])
+                j = cursor
+                pos = -1
+                while j < len(sub_slots):
+                    if not taken[j]:
+                        is_g = bool(slot_ground[sub_slots[j]])
+                        if needs_g:
+                            if is_g:
+                                pos = j
+                                break
+                        elif not is_g or sub_free_ground > sub_heavy_rem:
+                            pos = j
+                            break
+                    j += 1
+                if pos < 0:
+                    raise ValueError("no feasible slot inside aisle; check ground capacity")
+                taken[pos] = True
+                chosen[u] = sub_slots[pos]
+                if slot_ground[sub_slots[pos]]:
+                    sub_free_ground -= 1
+                if needs_g:
+                    sub_heavy_rem -= 1
+                while cursor < len(sub_slots) and taken[cursor]:
+                    cursor += 1
+
+    return pd.DataFrame(
+        {
+            "sku_id": catalog["sku_id"].to_numpy(),
+            "slot_id": slots["slot_id"].to_numpy()[chosen],
+            "score": scores_arr,
+        }
+    )
 
 
 def abc_xyz_classes(

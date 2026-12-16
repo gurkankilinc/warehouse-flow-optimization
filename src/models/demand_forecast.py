@@ -37,9 +37,16 @@ import numpy as np
 import pandas as pd
 
 from config import CONFIG, ModelConfig
-from src.features.build import TARGET, build_demand_features, feature_columns
+from src.features.build import TARGET, build_demand_features, build_horizon_features, feature_columns
 
-__all__ = ["DemandForecaster", "walk_forward_backtest", "evaluate_naive_baselines", "wmape"]
+__all__ = [
+    "DemandForecaster",
+    "walk_forward_backtest",
+    "evaluate_naive_baselines",
+    "evaluate_slotting_horizon",
+    "train_final_model",
+    "wmape",
+]
 
 
 def wmape(y_true: np.ndarray, y_pred: np.ndarray) -> float:
@@ -239,3 +246,90 @@ def train_final_model(
     return DemandForecaster().fit(
         df[df["date"] < valid_cut], df[df["date"] >= valid_cut], model_cfg
     )
+
+
+def evaluate_slotting_horizon(
+    daily_demand: pd.DataFrame,
+    catalog: pd.DataFrame,
+    cutoff_date: pd.Timestamp,
+    horizon_days: int,
+    *,
+    model: DemandForecaster | None = None,
+    model_cfg: ModelConfig | None = None,
+) -> pd.DataFrame:
+    """Score the frozen multi-week forecast that slotting actually consumes.
+
+    Unlike ``walk_forward_backtest`` (one-day-ahead accuracy with realised lags),
+    this freezes history at ``cutoff_date``, sums predictions over the full
+    ``horizon_days`` window, and compares against scaled trailing-window naive
+    rules on total-volume error (WMAPE) and SKU rank preservation (Spearman rho
+    and top-20% SKU overlap).
+    """
+    from scipy.stats import spearmanr
+
+    model_cfg = model_cfg or CONFIG.model
+    cutoff_date = pd.Timestamp(cutoff_date)
+    end_date = cutoff_date + pd.Timedelta(days=horizon_days)
+
+    df = daily_demand.copy()
+    df["date"] = pd.to_datetime(df["date"])
+    skus = catalog["sku_id"].to_numpy()
+
+    actual_slice = df[(df["date"] >= cutoff_date) & (df["date"] < end_date)]
+    actual = (
+        actual_slice.groupby("sku_id")["demand"]
+        .sum()
+        .reindex(skus, fill_value=0.0)
+        .to_numpy(dtype=float)
+    )
+
+    if model is None:
+        features = build_demand_features(df[df["date"] < cutoff_date], catalog, model_cfg)
+        model = train_final_model(features, cutoff_date, model_cfg)
+
+    horizon = build_horizon_features(df, catalog, cutoff_date, horizon_days, model_cfg)
+    lgb_preds = model.predict(horizon)
+    lgb_totals = (
+        pd.Series(lgb_preds, index=horizon["sku_id"].to_numpy())
+        .groupby(level=0)
+        .sum()
+        .reindex(skus, fill_value=0.0)
+        .to_numpy(dtype=float)
+    )
+
+    history = df[df["date"] < cutoff_date]
+    candidates: dict[str, np.ndarray] = {"lightgbm_frozen": lgb_totals}
+    for window in (28, 56, 90):
+        win_start = cutoff_date - pd.Timedelta(days=window)
+        sub = history[history["date"] >= win_start]
+        n_days_obs = max(int(sub["date"].nunique()), 1)
+        scale = float(horizon_days) / float(n_days_obs)
+        totals = (
+            sub.groupby("sku_id")["demand"]
+            .sum()
+            .reindex(skus, fill_value=0.0)
+            .to_numpy(dtype=float)
+            * scale
+        )
+        candidates[f"trailing_{window}d"] = totals
+
+    top_k = max(1, int(0.20 * len(skus)))
+    actual_top = set(np.argsort(-actual, kind="stable")[:top_k].tolist())
+
+    rows = []
+    for name, pred in candidates.items():
+        rho, _ = spearmanr(actual, pred)
+        pred_top = set(np.argsort(-pred, kind="stable")[:top_k].tolist())
+        overlap = len(actual_top & pred_top) / float(top_k)
+        rows.append(
+            {
+                "estimator": name,
+                "horizon_days": int(horizon_days),
+                "wmape": wmape(actual, pred),
+                "mae_sku_total": mae(actual, pred),
+                "bias_sku_total": bias(actual, pred),
+                "spearman_rho": float(rho) if not np.isnan(rho) else 0.0,
+                "top20_overlap": float(overlap),
+            }
+        )
+    return pd.DataFrame(rows)
