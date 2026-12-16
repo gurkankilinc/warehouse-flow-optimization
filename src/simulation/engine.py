@@ -29,6 +29,7 @@ re-derive the generator.
 
 from __future__ import annotations
 
+from collections import Counter
 import math
 from dataclasses import dataclass, field
 from typing import Callable
@@ -79,6 +80,8 @@ class Policies:
     #: How the crew picks what to load when it cannot load everything.
     #: "fifo" takes staged order; "triage" mirrors the picking-side rule.
     loading: str = "fifo"
+    #: Allow idle/available pickers to temporarily assist overloaded dock crews.
+    cross_train_loading: bool = False
     pick_time_model: object | None = None  # .predict(DataFrame) -> seconds
     risk_model: object | None = None       # .predict_proba(DataFrame) -> P(miss)
     name: str = "baseline"
@@ -297,6 +300,8 @@ def run_simulation(
     trace_records: list[dict] = []
     tour_counter = {"n": 0}
     putaway_counter = {"n": 0}
+    help_requests: list[dict] = []
+    cross_train_records: list[tuple[float, float]] = []
     free_doors = [door_bin_id(i) for i in range(truck_cfg.n_docks)] if event_log is not None else []
     free_loaders = [f"LT{i + 1:02d}" for i in range(truck_cfg.n_load_teams)] if event_log is not None else []
     free_putaway = [f"PA{i + 1:02d}" for i in range(picking_cfg.n_putaway_workers)] if event_log is not None else []
@@ -391,6 +396,16 @@ def run_simulation(
             if wait > 0:
                 yield env.timeout(wait)
                 continue
+
+            if policies.cross_train_loading and help_requests:
+                req = next((r for r in help_requests if r["active"] and not r["claimed"]), None)
+                if req is not None:
+                    req["claimed"] = True
+                    req["helped"] = True
+                    h_start = env.now
+                    yield req["done"]
+                    cross_train_records.append((h_start, env.now))
+                    continue
 
             tour = build_tour(env.now)
             if tour is None:
@@ -526,7 +541,13 @@ def run_simulation(
                 continue
 
             snapshot = list(pending_orders)
-            features = _risk_features(snapshot, env.now, picking_cfg)
+            features = _risk_features(
+                snapshot,
+                env.now,
+                picking_cfg,
+                staging_level=staging_area.level,
+                staging_capacity=truck_cfg.staging_capacity_orders,
+            )
 
             if log_risk_snapshots:
                 logged = features.copy()
@@ -611,14 +632,49 @@ def run_simulation(
                             truck_cfg.min_loading_window_h * 3600.0,
                         )
                         spent, loaded = 0.0, []
-                        for order in ready:
-                            cost = _loading_cost(order, truck_cfg)
-                            if spent + cost > window or len(loaded) >= int(row.capacity_orders):
-                                break
-                            spent += cost
-                            loaded.append(order)
+                        if not policies.cross_train_loading:
+                            for order in ready:
+                                cost = _loading_cost(order, truck_cfg)
+                                if spent + cost > window or len(loaded) >= int(row.capacity_orders):
+                                    break
+                                spent += cost
+                                loaded.append(order)
+                            yield env.timeout(spent)
+                        else:
+                            cap = int(row.capacity_orders)
+                            total_cost = sum(_loading_cost(o, truck_cfg) for o in ready[:cap])
+                            help_req = None
+                            if total_cost > window:
+                                help_req = {
+                                    "active": True,
+                                    "claimed": False,
+                                    "helped": False,
+                                    "done": env.event(),
+                                }
+                                help_requests.append(help_req)
+                            try:
+                                for order in ready:
+                                    if len(loaded) >= cap:
+                                        break
+                                    speedup = (
+                                        policy_cfg.cross_train_speedup
+                                        if (help_req is not None and help_req["helped"])
+                                        else 1.0
+                                    )
+                                    cost = _loading_cost(order, truck_cfg) / speedup
+                                    if spent + cost > window:
+                                        break
+                                    yield env.timeout(cost)
+                                    spent += cost
+                                    loaded.append(order)
+                            finally:
+                                if help_req is not None:
+                                    help_req["active"] = False
+                                    if help_req in help_requests:
+                                        help_requests.remove(help_req)
+                                    if not help_req["done"].triggered:
+                                        help_req["done"].succeed()
 
-                        yield env.timeout(spent)
                         if loaded:
                             yield staging_area.get(len(loaded))
                         for order in loaded:
@@ -855,6 +911,7 @@ def run_simulation(
     result = _collect_results(
         all_orders, tour_records, truck_records, putaway_records, snapshots,
         sim_cfg, picking_cfg, truck_cfg,
+        cross_train_records=cross_train_records if policies.cross_train_loading else None,
     )
     result.trace = pd.DataFrame(trace_records)
     return result
@@ -984,9 +1041,23 @@ def rough_route_distance(
 
 
 def _risk_features(
-    pending: list[PendingOrder], now_s: float, picking_cfg: PickingConfig
+    pending: list[PendingOrder],
+    now_s: float,
+    picking_cfg: PickingConfig,
+    *,
+    staging_level: int = 0,
+    staging_capacity: int = 300,
 ) -> pd.DataFrame:
-    queue_lines = sum(len(o.remaining) for o in pending)
+    lines_rem = np.array([len(o.remaining) for o in pending], dtype=float)
+    queue_lines = float(lines_rem.sum())
+    deadlines = np.array([o.deadline_s for o in pending], dtype=float)
+    order_idx = np.argsort(deadlines, kind="stable")
+    sorted_dl = deadlines[order_idx]
+    cum_lines = np.cumsum(lines_rem[order_idx])
+    right_pos = np.searchsorted(sorted_dl, deadlines, side="right") - 1
+    urgent_lines_ahead = cum_lines[right_pos]
+    truck_counts = Counter(o.truck_idx for o in pending)
+
     return pd.DataFrame(
         {
             "slack_s": [o.deadline_s - now_s - o.predicted_pick_s for o in pending],
@@ -998,6 +1069,10 @@ def _risk_features(
             "queue_lines": queue_lines,
             "hour_of_day": (now_s / 3600.0) % 24.0,
             "day_of_week": int((now_s / 86400.0) % 7),
+            "staging_level": float(staging_level),
+            "staging_fill_ratio": float(staging_level) / max(float(staging_capacity), 1.0),
+            "urgent_lines_ahead": urgent_lines_ahead,
+            "orders_same_truck": [truck_counts[o.truck_idx] for o in pending],
         }
     )
 
@@ -1011,6 +1086,7 @@ def _collect_results(
     sim_cfg: SimulationConfig,
     picking_cfg: PickingConfig,
     truck_cfg: TruckConfig,
+    cross_train_records: list[tuple[float, float]] | None = None,
 ) -> SimulationResult:
     orders_df = pd.DataFrame(
         [
@@ -1078,7 +1154,8 @@ def _collect_results(
     putaway_df = pd.DataFrame(putaway_records)
 
     kpis = _compute_kpis(
-        orders_df, tours_df, trucks_df, putaway_df, sim_cfg, picking_cfg, truck_cfg
+        orders_df, tours_df, trucks_df, putaway_df, sim_cfg, picking_cfg, truck_cfg,
+        cross_train_records=cross_train_records,
     )
     return SimulationResult(
         orders_df, tours_df, trucks_df, putaway_df, kpis, risk_snapshots
@@ -1093,6 +1170,7 @@ def _compute_kpis(
     sim_cfg: SimulationConfig,
     picking_cfg: PickingConfig,
     truck_cfg: TruckConfig,
+    cross_train_records: list[tuple[float, float]] | None = None,
 ) -> dict:
     m = orders_df[orders_df["in_measurement_window"]]
     warmup_s = sim_cfg.measure_start_s
@@ -1179,5 +1257,12 @@ def _compute_kpis(
         if not p.empty:
             kpis["putaway_distance_per_receipt_m"] = float(p["distance_m"].mean())
             kpis["putaway_total_distance_km"] = float(p["distance_m"].sum() / 1000.0)
+
+    if cross_train_records is not None:
+        measured = [
+            (s, e) for s, e in cross_train_records if warmup_s <= s <= end_s
+        ]
+        kpis["cross_train_helps"] = int(len(measured))
+        kpis["cross_train_picker_h"] = float(sum(e - s for s, e in measured) / 3600.0)
 
     return kpis

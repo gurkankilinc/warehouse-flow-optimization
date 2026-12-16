@@ -444,6 +444,8 @@ class PolicyConfig:
     risk_escalation_threshold: float = 0.35
     # Safety margin added to predicted pick time when computing slack.
     slack_safety_margin_s: float = 300.0
+    # Speedup applied to loading when a cross-trained picker assists the dock.
+    cross_train_speedup: float = 1.5
 
     # --- batching -----------------------------------------------------
     # Candidate pool the savings-based batcher considers when growing a tour.
