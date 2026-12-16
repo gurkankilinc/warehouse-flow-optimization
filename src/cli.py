@@ -30,8 +30,17 @@ COMMANDS: dict[str, tuple[str, str]] = {
     "loading-study": ("src.experiments.loading_study", "Run loading crew & cross-training study"),
     "slotting-study": ("src.experiments.slotting_study", "Run slotting horizon backtest & affinity study"),
     "ml3-study": ("src.experiments.ml3_study", "Run ML-3 calibration & on-policy study"),
+    "routing-reslotting-study": (
+        "src.experiments.routing_reslotting_study",
+        "Run Or-opt/congestion routing and costed rolling re-slotting study",
+    ),
+    "operations-study": (
+        "src.experiments.operations_study",
+        "Run wave schedule, zone picking, shared labor, and replenishment study",
+    ),
     "replay-export": ("src.replay.export", "Export replay.json and offline replay.html"),
     "erp-import": ("src.erp.io", "Import and validate ERP CSV tables"),
+    "api": ("src.api.app", "Launch the Starlette/Uvicorn REST API server"),
     "dashboard": ("app/dashboard.py", "Launch the interactive Streamlit dashboard"),
 }
 

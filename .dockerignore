@@ -1,0 +1,16 @@
+.git
+.github
+.venv
+.pytest_cache
+__pycache__
+*.pyc
+*.pyo
+*.pyd
+*.egg-info
+.DS_Store
+Claude outputs
+notebooks
+reports
+data/raw
+data/processed/*.parquet
+data/processed/*.joblib

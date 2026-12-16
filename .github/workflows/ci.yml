@@ -32,4 +32,4 @@ jobs:
       - name: Smoke check CLI and dashboard modules
         run: |
           python -m src.cli --help
-          python -c "import app.whatif, app.i18n, app.theme, app.svg_map; print('Imports OK')"
+          python -c "import src.api.app, app.erp_workflow, app.whatif, app.i18n, app.theme, app.svg_map, src.policies.reslotting; print('Imports OK')"

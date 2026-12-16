@@ -260,6 +260,54 @@ headline table. The ordering is unaffected. And the operating point used everywh
 not): the comparison is made where the baseline is struggling, not at a load where it
 comfortably copes.
 
+### Phase 3 deep-dive findings
+
+Phase 3 added targeted diagnostic studies (`loading-study`, `slotting-study`, and
+`ml3-study`, three replications each) to test the open hypotheses from Phase 1:
+
+**1 · Loading bottleneck & cross-trained labor (`reports/loading_study.csv`).**
+Sweeping `n_load_teams` from 1 to 4 at `staging_capacity_orders = 300` leaves `on_time_rate`
+unchanged at **0.9067** (baseline: 5.85 picking + 3.49 loading misses per 100 orders) and
+**0.9777** (optimised: 0.48 picking + 1.75 loading misses per 100 orders), while
+`loader_utilisation` drops from 8.59% (1 team) to 2.15% (4 teams) and
+`loading_window_used_pct` remains ~52.0%. Loading misses are therefore governed by the
+per-truck loading window and serial dock service rate rather than team queuing. Enabling
+**cross-training** (`cross_train=True`, 2 teams) so idle pickers assist overloaded trucks
+raises optimised `on_time_rate` from **0.9777** to **0.9873** (**+0.96 pp**, 95% CI
+`[+0.64 pp, +1.27 pp]`), halving loading misses from **1.75** to **0.76** per 100 orders
+via **15.0** assists (**5.49** picker-hours over 6 weeks). Conversely, cutting
+`staging_capacity_orders` below 200 triggers severe backpressure: **0.0%** on-time at
+100–150 orders and **56.00%** at 200 (vs **97.77%** at 300).
+
+**2 · Slotting horizon backtest & co-occurrence affinity (`reports/slotting_horizon_backtest.csv`, `reports/slotting_study.csv`).**
+Scored over the actual **109-day** frozen slotting horizon, `lightgbm_frozen` achieves the
+highest SKU rank correlation (**Spearman ρ = 0.9635**) and **91.25%** top-20% overlap
+(WMAPE **0.1771**, MAE **404.21**, bias **−142.45**), outperforming `trailing_28d`
+(ρ = 0.9339, 83.54% overlap, WMAPE 0.2576) and `trailing_56d` (ρ = 0.9459, 88.13%
+overlap, WMAPE 0.2304), while `trailing_90d` is nearly tied on ranking (ρ = 0.9561,
+90.42% overlap) with slightly lower WMAPE (**0.1669**) and bias (−56.92). Because both rank
+high-volume SKUs similarly, urgency slotting adds negligible gain over ABC. **Affinity
+slotting** (co-locating frequently co-ordered SKUs) does move travel:
+
+| Evacuation policy | Slotting | On-time | Distance / line | Aisles / tour |
+|---|---|---|---|---|
+| Baseline (EDD + S-shape) | `abc` | 0.9067 | 8.27 m | 9.52 |
+| Baseline (EDD + S-shape) | `affinity_0.7` | **0.9135** (+0.69 pp) | **8.03 m** (−0.23 m) | **7.38** |
+| Optimised (Triage + 2-opt) | `abc` | 0.9777 | 7.79 m | 8.46 |
+| Optimised (Triage + 2-opt) | `affinity_0.3` | **0.9782** (+0.05 pp) | **7.31 m** (−0.48 m) | **6.59** |
+| Optimised (Triage + 2-opt) | `affinity_0.7` | 0.9780 (+0.03 pp) | **7.31 m** (−0.48 m) | **6.57** |
+
+**3 · ML-3 probability calibration & on-policy retraining (`reports/ml3_study_offline.csv`, `reports/ml3_study_e2e.csv`).**
+Retraining ML-3 on-policy (under triage) with richer queue-state features raises pooled
+ROC-AUC from **0.8809** (`offpolicy_raw`) to **0.9582** (`onpolicy_raw`) and average
+precision from **0.4140** to **0.5894** (`onpolicy_raw`) / **0.5329** (`onpolicy_isotonic`),
+while isotonic calibration drops Brier score to **0.0230** (beating slack's **0.0260**
+on-policy). Even after fixing both calibration and distribution shift, end-to-end
+escalation still trails plain triage (**0.9777**, 2.23% missed): the best variant
+(`onpolicy_isotonic@thr=0.50`) scores **0.9747** (2.53% missed, **−0.30 pp**, 95% CI
+`[−0.66 pp, +0.05 pp]`), confirming that per-order risk escalation disrupts Moore-Hodgson
+triage.
+
 ---
 
 ### Where the demand sits
@@ -457,24 +505,69 @@ draws. Run-to-run variation in the baseline is large — on-time rate swings bet
 71% and 94% depending only on which congestion and delay realisation a replication drew.
 Without pairing, that noise would swamp the effect entirely.
 
+## Platform, Digital Twin & Phase 5 Extensions
+
+Beyond the core simulation benchmark, the repository provides an integrated digital-twin
+replay layer, bidirectional ERP/WMS interfaces, a REST API, container deployment, and
+configurable Phase 5 operational extensions:
+
+- **Offline 3D Replay Viewer (`src/replay/`, `app/viewer3d/viewer.html`) & v1 Contract
+  (`docs/replay_contract.md`, `src/replay/contract.py`):** Captures 13 validated event
+  types (`events.parquet`, `layout.json`, `run_meta.json`) from simulation runs and exports
+  deterministic `replay.json` bundles plus self-contained offline Three.js HTML viewers
+  (`replay.html`) with playback controls, picker/putaway/truck animation, and staging traces.
+- **Bidirectional ERP / WMS Adapter (`src/erp/`) & Live ERP Upload (`app/erp_workflow.py`):**
+  Maps warehouse master data (`storage_type`, `storage_bin`, `product`,
+  `fixed_bin_assignment`, `resource`) and 7 document tables (`inbound_delivery`,
+  `transport_unit`, `wave`, `outbound_delivery_order`, `odo_item`, `warehouse_order`,
+  `warehouse_task`) between engine frames, event logs, and CSV imports with schema
+  validation, `mapping.yaml` column aliasing, explicit `rejects.csv` reporting, and an
+  interactive Live ERP Upload workflow.
+- **REST API (`src/api/`) & Container Deployment (`Dockerfile`, `docker-compose.yml`):**
+  Starlette/Uvicorn HTTP service exposing OpenAPI documentation (`/docs`) for simulation,
+  replay, and ERP operations alongside containerized API + Streamlit dashboard services.
+- **Interactive 11-Tab Streamlit Dashboard (`app/dashboard.py`, `app/whatif.py`):**
+  Bilingual (EN/TR) executive and technical cockpit spanning Overview, Warehouse,
+  Placement, Evacuation, Order Journey, Optimization Map, Putaway, What-If & ROI
+  calculator, 3D Replay, Live ERP Upload, and Results.
+- **Unified CLI & Parallel Runner (`src/cli.py`, `wfo`, `src/experiments/_parallel.py`):**
+  Single entrypoint (`python -m src.cli <command>` or installed `wfo` script) with
+  `--workers` `ProcessPoolExecutor` parallelism across experiment sweeps.
+- **Phase 5 Operational Extensions:** Configurable engine and policy extensions for
+  `or_opt` and `congestion_aware` routing (`src/policies/routing.py`), costed rolling
+  re-slotting accounting for picker relocation effort (`src/policies/reslotting.py`),
+  planned wave release schedules, multi-zone picking, shared putaway/picking labor pools,
+  and reserve-to-pick-face replenishment.
+
 ## Repository layout
 
 ```
 config.py                    every tunable parameter, in one file
+src/cli.py                   unified CLI entrypoint (`python -m src.cli` / `wfo`)
 src/calibration/             download, clean and fit parameters from real data
 src/simulation/              warehouse, catalog, orders, trucks, SimPy engine
 src/features/                demand features (leakage-free by construction)
 src/models/                  ML-1 demand, ML-2 pick time, ML-3 SLA risk
-src/policies/                slotting (placement); dispatch, batching, routing (evacuation)
-src/experiments/             comparison, ablation, dispatch study, stress tests, load curve
-notebooks/                   calibration + EDA, then models + results
-app/dashboard.py             Streamlit demo, Turkish and English
+src/policies/                slotting, reslotting, dispatch, batching, routing
+src/experiments/             comparison, ablation, Phase 1 & Phase 3 studies, parallel runner
+src/replay/                  v1 event log contract, layout, track builder, 3D HTML exporter
+src/erp/                     WMS/ERP schema, bidirectional adapter, document builder, CSV I/O
+src/api/                     Starlette/Uvicorn REST API with OpenAPI `/docs`
+app/dashboard.py             11-tab Streamlit demo (Turkish and English)
+app/whatif.py                What-If simulation backend, ROI calculator, 3D replay helper
+app/erp_workflow.py          Live ERP CSV upload, validation, and scenario execution workflow
+app/viewer3d/viewer.html     self-contained Three.js 3D replay viewer template
 app/theme.py                 palette, CSS, and the one place the building is drawn
 app/svg_map.py               animated floor plan for the order journey
 app/i18n.py                  TR/EN string table
-tests/                       geometry, optimality, leakage, simulation invariants
+docs/replay_contract.md      v1 replay and ERP interface specification
+notebooks/                   calibration + EDA, then models + results
+tests/                       geometry, optimality, leakage, simulation, replay, ERP, API tests
 data/sample/                 committed extracts so the data is visible without running anything
 reports/                     result tables, committed so the numbers can be checked
+Dockerfile                   container image definition for API and dashboard services
+docker-compose.yml           multi-service local stack definition
+CHANGELOG.md                 release history from v0.1.0 through v0.5.0
 ```
 
 ## Running it
@@ -485,18 +578,29 @@ pip install -r requirements.txt
 ```
 
 Tested on Python 3.14 (numpy 2.5, pandas 3.1, lightgbm 4.7, simpy 4.1). Running the
-notebooks additionally needs `pip install -r requirements-dev.txt`.
+notebooks additionally needs `pip install -r requirements-dev.txt`. Installing the package
+(`pip install -e .`) also registers the `wfo` console script.
 
 ```bash
-python -m src.calibration.fit_parameters    # download + clean + calibrate (~2 min)
-python -m src.simulation.generate           # build all datasets (~5 s)
-python -m src.models.evaluate               # three models vs their baselines
-python -m src.experiments.run_comparison    # scenario comparison + ablation
-python -m src.experiments.dispatch_study    # why the obvious dispatch upgrades fail
-python -m src.experiments.stress_test       # does the gain survive abnormal conditions
-python -m src.experiments.load_curve        # where the warehouse tips over
-pytest tests/                               # geometry, optimality, leakage, invariants
-streamlit run app/dashboard.py              # interactive demo
+# Unified CLI (or replace `python -m src.cli` with `wfo`)
+python -m src.cli calibrate                  # download + clean + calibrate (~2 min)
+python -m src.cli generate                   # build all datasets (~5 s)
+python -m src.cli evaluate                   # three models vs their baselines
+python -m src.cli compare --workers 8        # scenario comparison + ablation
+python -m src.cli dispatch-study --workers 8 # why the obvious dispatch upgrades fail
+python -m src.cli stress-test --workers 8    # does the gain survive abnormal conditions
+python -m src.cli load-curve --workers 8     # where the warehouse tips over
+python -m src.cli loading-study --workers 8  # loading crew, cross-training & staging sweeps
+python -m src.cli slotting-study --workers 8 # 109-day horizon backtest & affinity slotting
+python -m src.cli ml3-study --workers 8      # ML-3 calibration & on-policy retraining study
+python -m src.cli replay-export tests/fixtures/replay_mini --out ./out  # offline 3D HTML
+python -m src.cli erp-import tests/fixtures/replay_mini --out ./out     # validate ERP CSVs
+python -m src.cli dashboard                  # 11-tab interactive Streamlit app
+pytest tests/                                # full test suite
+
+# REST API & Docker
+uvicorn src.api:app --reload                 # OpenAPI docs at http://127.0.0.1:8000/docs
+docker compose up --build                    # containerized API + dashboard stack
 ```
 
 Everything is seeded from `config.py`, so two people running these commands get identical
@@ -506,38 +610,34 @@ numbers.
 
 Stated plainly, because a project that lists none has not looked:
 
-- **Single-deep storage, one slot per SKU.** No replenishment from reserve to pick face,
-  and no capacity spillover when a fast mover outgrows its location.
-- **Slotting is decided once**, at the start of the measured period. Rolling re-slotting
-  would need the picker time that relocating stock consumes to be modelled too; counting
-  the benefit without the cost would overstate the gain.
-- **Putaway uses its own crew** and does not compete with pickers for labour. Real
-  warehouses often share, which would couple inbound and outbound in ways this does not.
-- **One dock area and no zone picking.** Wave release is a single fixed horizon, not a
-  planned wave schedule.
-- **The loading constants are assumed, not measured.** Two teams, 14 s of set-up per
-  order and 0.05 s per unit were set by hand after the first version deadlocked. The
-  picking/loading split of the misses is conditional on them, and crew size has not
-  been swept.
-- **Forecast accuracy at the slotting horizon is not scored.** The ML-1 backtest is
-  one-day-ahead; the frozen, multi-week forecast that slotting consumes is not compared
-  against naive rules.
+- **Synthetic warehouse geometry & unmeasured loading constants.** No public dataset
+  contains real warehouse slot layouts, so facility dimensions and physical truck-loading
+  constants (two teams, 14 s set-up per order, 0.05 s per unit) are assumed rather than
+  measured on a real dock; Phase 3's `loading-study` characterizes sensitivity across
+  crew counts (1–4), cross-training, and staging limits (100–300).
 - **Cross aisles cost no storage.** The middle cross aisle gives the picker the travel
   shortcut a real corridor would, without consuming the bays it would physically occupy.
-  Since the routing gain is measured against an S-shape baseline *in the same layout*, the
-  comparison is unaffected — but the absolute slot count is optimistic by roughly one
-  bay-row per cross aisle.
-- **The demand calibration is one retailer's**, with a pronounced wholesale character —
-  25 lines per order is high, and a consumer e-commerce operation would look different.
+  In the 3D replay (`docs/replay_contract.md`), the viewer opens a visual gap while
+  simulation travel distances remain computed on the unmodified grid. Since routing gain is
+  measured against S-shape *in the same layout*, the comparison is unaffected, though the
+  absolute slot count is optimistic by roughly one bay-row per cross aisle.
+- **Single-retailer demand calibration.** Demand is calibrated from one UK wholesaler's
+  invoices (~25 lines per order); a consumer e-commerce fulfilment operation with 1–3 lines
+  per order would behave differently.
+- **Extended operational modes are opt-in.** Phase 1's core benchmark runs with single-deep
+  bins, static initial slotting, dedicated putaway crew, and fixed wave horizon so published
+  results remain directly comparable; rolling re-slotting (`src/policies/reslotting.py`),
+  reserve replenishment, zone picking, planned wave schedules, and shared putaway labor are
+  implemented in Phase 5 as configurable extensions rather than retroactive edits to the
+  Phase 1 baseline numbers.
 
 ## Future work
 
-A sweep of loading-crew capacity, to see how robust the picking/loading split is; scoring
-the frozen slotting forecast against naive rules; multi-block layouts with zone picking;
-replenishment as a first-class decision;
-relocation-aware rolling re-slotting; and — with the caveats above understood — comparing
-the triage rule against a learned dispatch policy, where the honest baseline is now a
-genuinely strong one.
+Multi-retailer e-commerce demand calibration (small-basket 1–3 line profiles), field
+measurement of dock set-up and loading service times, and controlled end-to-end sweeps
+quantifying the Phase 5 operational extensions (rolling re-slotting cadence, reserve
+replenishment thresholds, zone boundaries, and shared inbound/outbound labor) against the
+Phase 1 and Phase 3 benchmarks.
 
 ---
 
@@ -793,6 +893,54 @@ etkilenmiyor. İkincisi, diğer her yerde kullanılan çalışma noktası olan g
 baseline'ın kendi %95 tavanının hemen ötesinde (175 tutuyor, 200 tutmuyor): karşılaştırma,
 baseline'ın rahatça başa çıktığı bir yükte değil, zorlandığı bir yükte yapılıyor.
 
+### Faz 3 derinlemesine bulgular
+
+Faz 3, Faz 1'deki açık soruları test etmek için üç hedefli çalışma ekledi (`loading-study`,
+`slotting-study` ve `ml3-study`; her noktada üç replikasyon):
+
+**1 · Yükleme darboğazı ve çapraz eğitim (`reports/loading_study.csv`).**
+`staging_capacity_orders = 300` iken `n_load_teams`'i 1'den 4'e taramak zamanında sevk
+oranını değiştirmiyor: baseline **0,9067** (%9,33 kaçırma: 100 siparişte 5,85 toplama + 3,49
+yükleme) ve optimize **0,9777** (%2,23 kaçırma: 0,48 toplama + 1,75 yükleme);
+`loader_utilisation` %8,59'dan (1 ekip) %2,15'e (4 ekip) düşerken `loading_window_used_pct`
+~%52,0 düzeyinde kalıyor. Yükleme kaçırmaları ekip kuyruğundan değil, kamyon başına sabit
+yükleme penceresinden kaynaklanıyor. Toplayıcıların aşırı yüklü kamyonlara destek verdiği
+**çapraz eğitim** (`cross_train=True`, 2 ekip) açıldığında optimize zamanında sevk oranı
+**0,9777**'den **0,9873**'e çıkıyor (**+0,96 puan**, %95 GA `[+0,64, +1,27]` puan),
+yükleme kaynaklı kaçırmalar 100 siparişte **1,75 → 0,76**'ya iniyor ve 6 haftada yalnızca
+**15,0** destek (**5,49** toplayıcı-saat) harcanıyor. Buna karşılık `staging_capacity_orders`
+200'ün altına düşürüldüğünde şiddetli geri basınç ve kilitlenme oluşuyor (100–150'de
+**%0,0**, 200'de **%56,00**, 300'de **%97,77** zamanında sevk).
+
+**2 · Yerleştirme ufku testi ve birliktelik (affinity) yerleştirmesi (`reports/slotting_horizon_backtest.csv`, `reports/slotting_study.csv`).**
+Yerleştirmenin gerçekten tükettiği **109 günlük** dondurulmuş ufukta `lightgbm_frozen` en
+yüksek SKU sıra korelasyonunu (**Spearman ρ = 0,9635**) ve **%91,25** ilk-%20 örtüşmesini
+yakalıyor (WMAPE **0,1771**, MAE **404,21**, yanlılık **−142,45**); `trailing_28d`
+(ρ = 0,9339, %83,54 örtüşme, WMAPE 0,2576) ve `trailing_56d`'yi (ρ = 0,9459, %88,13
+örtüşme, WMAPE 0,2304) geçiyor, `trailing_90d` ise sıralamada çok yakın (ρ = 0,9561,
+%90,42 örtüşme) ve WMAPE (**0,1669**) ile yanlılıkta (−56,92) biraz daha iyi. Yüksek
+hacimli SKU'ları benzer sıraladıkları için aciliyet yerleştirmesi ABC'ye karşı belirgin fark
+yaratmıyor. Sık birlikte sipariş edilen ürünleri aynı koridorlara toplayan **birliktelik
+yerleştirmesi** ise yürümeyi gerçekten düşürüyor:
+
+| Tahliye politikası | Yerleştirme | Zamanında sevk | Mesafe / satır | Koridor / tur |
+|---|---|---|---|---|
+| Baseline (EDD + S-shape) | `abc` | 0,9067 | 8,27 m | 9,52 |
+| Baseline (EDD + S-shape) | `affinity_0.7` | **0,9135** (+0,69 puan) | **8,03 m** (−0,23 m) | **7,38** |
+| Optimize (Triage + 2-opt) | `abc` | 0,9777 | 7,79 m | 8,46 |
+| Optimize (Triage + 2-opt) | `affinity_0.3` | **0,9782** (+0,05 puan) | **7,31 m** (−0,48 m) | **6,59** |
+| Optimize (Triage + 2-opt) | `affinity_0.7` | 0,9780 (+0,03 puan) | **7,31 m** (−0,48 m) | **6,57** |
+
+**3 · ML-3 kalibrasyon ve politika-içi yeniden eğitim (`reports/ml3_study_offline.csv`, `reports/ml3_study_e2e.csv`).**
+ML-3'ü politika-içi (triage altında) ve daha zengin kuyruk öznitelikleriyle yeniden eğitmek
+çevrimdışı havuzlanmış ROC-AUC'yi **0,8809**'dan (`offpolicy_raw`) **0,9582**'ye
+(`onpolicy_raw`), average precision'ı **0,4140**'tan **0,5894** (`onpolicy_raw`) /
+**0,5329** (`onpolicy_isotonic`) düzeyine çıkarıyor; izotonik kalibrasyon Brier skorunu
+**0,0230**'a düşürerek slack tabanını (**0,0260**) geçiyor. Buna rağmen uçtan uca
+eskalasyon hâlâ düz triage'ı (**0,9777**, %2,23 kaçırma) geçemiyor: en iyi kalibreli
+politika-içi varyant (`onpolicy_isotonic@thr=0.50`) **0,9747** (%2,53 kaçırma, triage'a
+göre **−0,30 puan**, %95 GA `[−0,66, +0,05]` puan) elde ediyor.
+
 ### Problem: sevkiyat tek bir iş değil, iki ayrı problem
 
 Bir ürünün depodan çıkması iki farklı kararın sonucudur; ikisi farklı zaman ölçeğinde,
@@ -914,32 +1062,74 @@ doğrulayan bir kehanete dönüşmesidir. Beş savunma:
   gerçekleşmesini görüyor. Baseline'ın koşudan koşuya oynaklığı büyük (%71–%94); eşleştirme
   olmasa bu gürültü etkiyi tamamen yutardı.
 
+### Platform, Dijital İkiz ve Faz 5 Uzantıları
+
+Çekirdek simülasyon kıyaslamasının ötesinde depo, uçtan uca bir dijital ikiz tekrar
+oynatma katmanı, çift yönlü ERP/WMS arayüzleri, REST API, konteyner kurulumu ve
+yapılandırılabilir Faz 5 operasyonel uzantıları içerir:
+
+- **Çevrimdışı 3B Tekrar Oynatıcı (`src/replay/`, `app/viewer3d/viewer.html`) ve v1 Kontratı
+  (`docs/replay_contract.md`, `src/replay/contract.py`):** Simülasyon koşularından 13
+  doğrulanmış olay türünü (`events.parquet`, `layout.json`, `run_meta.json`) yakalar;
+  deterministik `replay.json` paketleri ve tek dosyalık çevrimdışı Three.js HTML
+  oynatıcıları (`replay.html`) üretir.
+- **Çift Yönlü ERP / WMS Adaptörü (`src/erp/`) ve Canlı ERP Yükleme (`app/erp_workflow.py`):**
+  Ana verileri (`storage_type`, `storage_bin`, `product`, `fixed_bin_assignment`,
+  `resource`) ve 7 belge tablosunu (`inbound_delivery`, `transport_unit`, `wave`,
+  `outbound_delivery_order`, `odo_item`, `warehouse_order`, `warehouse_task`) motor
+  tabloları, olay günlüğü ve CSV içe/dışa aktarımları arasında şema doğrulama,
+  `mapping.yaml` sütun eşleme ve açık `rejects.csv` raporlaması ile dönüştürür.
+- **REST API (`src/api/`) ve Docker (`Dockerfile`, `docker-compose.yml`):** Simülasyon,
+  3B tekrar ve ERP akışları için `/docs` altında OpenAPI dokümantasyonu sunan
+  Starlette/Uvicorn servisi ve konteynerleştirilmiş API + dashboard kurulumu.
+- **11 Sekmeli Etkileşimli Streamlit Paneli (`app/dashboard.py`, `app/whatif.py`):**
+  Genel Bakış, Depo, Yerleştirme, Tahliye, Sipariş Yolculuğu, Optimizasyon Haritası,
+  Mal Kabul, What-If & ROI hesaplayıcısı, 3B Tekrar Oynatıcı, Canlı ERP Yükleme ve
+  Sonuçlar sekmelerini Türkçe ve İngilizce sunar.
+- **Birleşik CLI ve Paralel Koşucu (`src/cli.py`, `wfo`, `src/experiments/_parallel.py`):**
+  Tüm aşamaları `python -m src.cli <komut>` (veya `wfo`) üzerinden çalıştırır ve deney
+  taramalarında `--workers` ile `ProcessPoolExecutor` paralelliği sağlar.
+- **Faz 5 Operasyonel Uzantıları:** `or_opt` ve `congestion_aware` rota stratejileri
+  (`src/policies/routing.py`), toplayıcı yer değiştirme emeğini hesaba katan maliyetli
+  yuvarlanan yeniden yerleştirme (`src/policies/reslotting.py`), planlı dalga
+  çizelgeleri, bölge (zone) toplama, paylaşımlı mal kabul/toplama iş gücü ve rezervden
+  toplama yüzüne ikmal mekanizmaları.
+
 ### Sınırlar
 
-- Tek derinlikli depolama, SKU başına tek slot; rezervden toplama yüzüne ikmal yok.
-- Yerleştirme bir kez karar veriliyor; yuvarlanan yeniden yerleştirme, stok taşımanın
-  götürdüğü toplayıcı zamanını da modellemeyi gerektirirdi.
-- Mal kabul kendi ekibiyle çalışıyor, toplayıcılarla iş gücü için yarışmıyor.
-- Tek dock alanı ve bölge toplama yok; dalga bırakma planlı bir dalga çizelgesi değil, tek
-  bir sabit ufuk.
-- Yükleme sabitleri varsayım, ölçüm değil. İki ekip, sipariş başına 14 sn hazırlık ve
-  birim başına 0,05 sn, ilk sürüm kilitlendikten sonra elle ayarlandı. Kaçırmaların
-  toplama/yükleme dağılımı bunlara bağlı ve ekip büyüklüğü taranmadı.
-- Yerleştirme ufkundaki tahmin doğruluğu puanlanmıyor. ML-1 testi bir-gün-ilerisi;
-  yerleştirmenin tükettiği dondurulmuş çok haftalık tahmin naif kurallarla
-  karşılaştırılmadı.
-- Çapraz koridorlar depolama alanından yemiyor: orta çapraz koridor, gerçek bir koridorun
-  sağlayacağı kestirmeyi veriyor ama fiziksel olarak işgal edeceği raf gözlerini
-  tüketmiyor. Rota kazancı *aynı yerleşimdeki* S-shape tabanına karşı ölçüldüğü için
-  karşılaştırma bundan etkilenmiyor; ancak mutlak raf gözü sayısı çapraz koridor başına
-  yaklaşık bir sıra kadar iyimser.
-- Kalibrasyon tek bir perakendecinin verisinden ve belirgin bir toptancı karakteri taşıyor.
+- **Sentetik depo geometrisi ve ölçülmeyen yükleme sabitleri.** Gerçek raf gözü yerleşimi
+  içeren açık bir veri seti olmadığı için tesis boyutları ve yükleme sabitleri (iki ekip,
+  sipariş başına 14 sn hazırlık, birim başına 0,05 sn) sahadan ölçülmemiş, varsayılmıştır;
+  Faz 3 `loading-study` çalışması ekip sayısına (1–4), çapraz eğitime ve staging
+  kapasitesine (100–300) göre duyarlılığı açıkça ölçer.
+- **Çapraz koridorlar depolama alanından yemiyor:** orta çapraz koridor 3B oynatıcıda
+  görsel bir boşluk olarak açılırken (`docs/replay_contract.md`), simülasyon yürüme
+  mesafeleri özgün ızgara üzerinde kalır. Rota kazancı *aynı yerleşimdeki* S-shape tabanına
+  karşı ölçüldüğü için karşılaştırma etkilenmez; mutlak raf gözü sayısı çapraz koridor
+  başına yaklaşık bir sıra iyimserdir.
+- **Tek perakendeci kalibrasyonu:** talep tek bir İngiliz toptancının faturalarından
+  kalibre edilmiştir (sipariş başına ~25 satır); 1–3 satırlı B2C e-ticaret operasyonu
+  farklı davranacaktır.
+- **Genişletilmiş operasyonel kipler isteğe bağlıdır:** Faz 1 ana kıyaslaması sonuçların
+  birebir karşılaştırılabilir kalması için tek derinlikli gözler, dönem başı statik
+  yerleştirme, ayrı mal kabul ekibi ve sabit dalga ufkuyla koşar; yuvarlanan yeniden
+  yerleştirme (`src/policies/reslotting.py`), rezerv ikmali, bölge toplama, planlı dalga
+  çizelgeleri ve paylaşımlı iş gücü Faz 5'te yapılandırılabilir uzantılar olarak eklenmiştir.
+
+### Depo yapısı
+
+Yukarıdaki [Repository layout](#repository-layout) ağacı tüm modülleri kapsar: çekirdek
+simülasyon ve modeller (`src/calibration/`, `src/simulation/`, `src/features/`,
+`src/models/`, `src/policies/`, `src/experiments/`), dijital ikiz ve entegrasyon katmanı
+(`src/replay/`, `src/erp/`, `src/api/`, `src/cli.py`), arayüz (`app/`, `docs/`) ve
+test/rapor artefaktları (`tests/`, `reports/`, `CHANGELOG.md`).
 
 ### Çalıştırma
 
-Yukarıdaki [Running it](#running-it) bölümündeki komutlar geçerlidir. Her şey
-`config.py`'daki tohumdan türediği için aynı komutları çalıştıran iki kişi birebir aynı
-sayıları alır.
+Yukarıdaki [Running it](#running-it) bölümündeki `python -m src.cli` (veya `wfo`),
+`uvicorn src.api:app --reload` ve `docker compose up --build` komutları geçerlidir. Her
+şey `config.py`'daki tohumdan türediği için aynı komutları çalıştıran iki kişi birebir
+aynı sayıları alır.
 
 ---
 

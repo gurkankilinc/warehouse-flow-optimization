@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "warehouse-flow-optimization"
-version = "0.4.0"
+version = "0.5.0"
 description = "Forecast-driven slotting, deadline-aware dispatch, pick routing, 3D replay, and ERP integration for a distribution centre."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -20,6 +20,8 @@ dependencies = [
     "simpy>=4.1",
     "matplotlib>=3.8",
     "streamlit>=1.32",
+    "starlette>=0.37",
+    "uvicorn>=0.29",
     "openpyxl>=3.1",
     "requests>=2.31",
 ]
