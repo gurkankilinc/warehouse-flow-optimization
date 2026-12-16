@@ -42,6 +42,8 @@ import pandas as pd
 from config import CONFIG, ModelConfig
 
 __all__ = [
+    "FEATURES",
+    "EXTENDED_FEATURES",
     "SLARiskModel",
     "build_training_set",
     "evaluate_sla_risk",
@@ -58,6 +60,12 @@ FEATURES = [
     "queue_lines",
     "hour_of_day",
     "day_of_week",
+]
+EXTENDED_FEATURES = FEATURES + [
+    "staging_level",
+    "staging_fill_ratio",
+    "urgent_lines_ahead",
+    "orders_same_truck",
 ]
 TARGET = "missed"
 
@@ -81,17 +89,25 @@ class SLARiskModel:
     model: object = None
     features: list[str] | None = None
     threshold: float = 0.5
+    calibrator: object = None
+    calibrate_method: str | None = None
 
     def fit(
         self,
         train: pd.DataFrame,
         valid: pd.DataFrame | None = None,
         model_cfg: ModelConfig | None = None,
+        *,
+        calibrate: str | None = None,
+        use_extended_features: bool = False,
     ) -> "SLARiskModel":
         import lightgbm as lgb
 
         model_cfg = model_cfg or CONFIG.model
-        self.features = [c for c in FEATURES if c in train.columns]
+        candidates = EXTENDED_FEATURES if use_extended_features else FEATURES
+        self.features = [c for c in candidates if c in train.columns]
+        self.calibrator = None
+        self.calibrate_method = calibrate
 
         self.model = lgb.LGBMClassifier(
             objective="binary",
@@ -117,14 +133,52 @@ class SLARiskModel:
             ]
 
         self.model.fit(train[self.features], train[TARGET], **fit_kwargs)
+
+        if calibrate is not None and valid is not None and not valid.empty:
+            raw_valid = self.model.predict_proba(valid[self.features])[:, 1]
+            y_valid = valid[TARGET].to_numpy()
+            if len(np.unique(y_valid)) >= 2:
+                if calibrate == "isotonic":
+                    from sklearn.isotonic import IsotonicRegression
+
+                    iso = IsotonicRegression(y_min=0.0, y_max=1.0, out_of_bounds="clip")
+                    iso.fit(raw_valid, y_valid)
+                    self.calibrator = iso
+                elif calibrate == "sigmoid":
+                    from scipy.special import logit
+                    from sklearn.linear_model import LogisticRegression
+
+                    logits = logit(np.clip(raw_valid, 1e-6, 1.0 - 1e-6))[:, None]
+                    lr = LogisticRegression()
+                    lr.fit(logits, y_valid)
+                    self.calibrator = lr
+                else:
+                    raise ValueError(f"Unknown calibration method: {calibrate!r}")
+
         return self
 
     def predict_proba(self, frame: pd.DataFrame) -> np.ndarray:
-        frame = frame.copy()
-        for col in self.features:
-            if col not in frame.columns:
+        missing = [c for c in self.features if c not in frame.columns]
+        if missing:
+            frame = frame.copy()
+            for col in missing:
                 frame[col] = 0.0
-        return self.model.predict_proba(frame[self.features])[:, 1]
+        X = frame[self.features].to_numpy(dtype=float)
+        if hasattr(self.model, "booster_"):
+            # Bypass sklearn wrapper overhead and avoid OpenMP thread contention across workers.
+            raw = np.asarray(self.model.booster_.predict(X, num_threads=1), dtype=float)
+        else:
+            raw = self.model.predict_proba(frame[self.features])[:, 1]
+        if self.calibrator is None:
+            return raw
+        if self.calibrate_method == "isotonic":
+            return np.clip(self.calibrator.predict(raw), 0.0, 1.0)
+        if self.calibrate_method == "sigmoid":
+            from scipy.special import logit
+
+            logits = logit(np.clip(raw, 1e-6, 1.0 - 1e-6))[:, None]
+            return self.calibrator.predict_proba(logits)[:, 1]
+        return raw
 
     def feature_importance(self) -> pd.DataFrame:
         return (
@@ -174,7 +228,11 @@ def _slack_only_baseline(frame: pd.DataFrame) -> np.ndarray:
 
 
 def evaluate_sla_risk(
-    data: pd.DataFrame, model_cfg: ModelConfig | None = None
+    data: pd.DataFrame,
+    model_cfg: ModelConfig | None = None,
+    *,
+    calibrate: str | None = None,
+    use_extended_features: bool = False,
 ) -> tuple[SLARiskModel, pd.DataFrame]:
     """Time-split fit and evaluation against the slack-only rule."""
     from sklearn.metrics import (
@@ -190,7 +248,11 @@ def evaluate_sla_risk(
 
     inner = train["snapshot_s"].quantile(0.85)
     model = SLARiskModel().fit(
-        train[train["snapshot_s"] < inner], train[train["snapshot_s"] >= inner], model_cfg
+        train[train["snapshot_s"] < inner],
+        train[train["snapshot_s"] >= inner],
+        model_cfg,
+        calibrate=calibrate,
+        use_extended_features=use_extended_features,
     )
 
     y = test[TARGET].to_numpy()
