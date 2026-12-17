@@ -16,8 +16,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Live ERP Upload workflow (`app/erp_workflow.py`):**
   - Interactive CSV upload, schema validation, mapping, and simulation execution integrated into the 11-tab Streamlit dashboard (`app/dashboard.py`).
 - **Documentation:**
-  - Bilingual (`README.md`) Phase 3 deep-dive findings, Platform / Digital Twin / Phase 5 overview, updated repository layout, unified CLI instructions, and updated limitations.
+  - Bilingual (`README.md`) Phase 3 deep-dive findings, Platform / Digital Twin / Phase 5 overview, full-scale Phase 5 experimental tables (`reports/routing_benchmark.csv`, `reports/reslotting_study.csv`, `reports/operations_study.csv`), updated repository layout, unified CLI instructions (`routing-reslotting-study`, `operations-study`, `api`), and updated limitations.
+  - Updated `notebooks/02_models_and_results.ipynb` (Sections 8–9) with Phase 3 & Phase 5 charts and tables.
   - Added `CHANGELOG.md` covering `v0.1.0` through `v0.5.0`.
+
+### Changed
+- Optimized `zone_picking` queue indexing in `src/simulation/engine.py` (`zone_pending` per-zone order tracking), cutting multi-zone 6-week replication runtime from >10 min to <3.5 min with zero change to simulation semantics.
 
 ## [0.4.0] - 2026-12-10
 

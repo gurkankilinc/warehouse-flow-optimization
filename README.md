@@ -539,6 +539,34 @@ configurable Phase 5 operational extensions:
   planned wave release schedules, multi-zone picking, shared putaway/picking labor pools,
   and reserve-to-pick-face replenishment.
 
+### Phase 5 experimental results
+
+**Routing heuristics across cross aisles (`reports/routing_benchmark.csv`, 300 tours/row, 2,880 slots).**
+Or-opt sub-chain relocation and congestion-aware routing widen the gain over S-shape whenever cross aisles exist, while still tying at exact `0.0%` for a single cross aisle:
+
+| Cross aisles | `s_shape` | `nn_2opt` (vs S-shape) | `nn_or_opt` (vs S-shape) | `congestion_aware` (vs S-shape) |
+|---|---|---|---|---|
+| 1 | 624.75 m | 624.75 m (0.00%) | 624.75 m (0.00%) | 624.75 m (0.00%) |
+| 2 | 481.70 m | 426.93 m (−11.37%) | 424.87 m (−11.80%) | 423.92 m (−12.00%) |
+| 3 | 360.87 m | 311.90 m (−13.57%) | 309.84 m (−14.14%) | 309.82 m (−14.15%) |
+| 4 | 331.94 m | 269.52 m (−18.80%) | 267.09 m (−19.54%) | 266.96 m (−19.58%) |
+
+**Costed rolling re-slotting (`reports/reslotting_study.csv`, 2,400 SKUs over 42 days).**
+Under stationary long-run SKU popularity, re-slotting every week to chase trailing 14-day fluctuations chases sample noise: across budgets from 25 moves/week (`144` moves, `3.74 h` labor) to unconstrained (`2,912` moves, `73.33 h` labor), both pick travel (`+242.1 km` to `+855.4 km`) and total net hours worsen (`−62.22 h` to `−279.95 h`). Static slotting therefore wins unless true product-lifecycle regime shifts occur.
+
+**Operational realism sweeps (`reports/operations_study.csv`, 3 CRN replications, 6 weeks).**
+Adding dock-side waves, zone partitions, shared putaway labor, or forward-pick replenishment exposes real operational friction relative to the frictionless `baseline_opt` (`0.9777` on-time, `7.78 m/line`):
+
+| Scenario | On-time | Δ vs `baseline_opt` (95% CI) | Dist / line | Key operational driver |
+|---|---|---|---|---|
+| `baseline_opt` | 0.9777 | — | 7.78 m | Continuous release, dedicated putaway |
+| `planned_waves_4x` | 0.8902 | −8.75 pp [−9.08, −8.43] | 7.17 m | Batching rises (4.51/tour); wave queuing costs SL |
+| `planned_waves_2x` | 0.8469 | −13.08 pp [−13.39, −12.76] | 7.09 m | Wider wave bunching drops dwell to 11.95 h |
+| `zone_picking_2z` | 0.8783 | −9.94 pp [−10.76, −9.13] | 7.73 m | 5,874 consolidation handoffs + front-zone skew |
+| `shared_labor` | 0.8964 | −8.13 pp [−9.98, −6.27] | 6.98 m | Pickers spend 907.6 h on inbound putaway |
+| `replenishment` | 0.7106 | −26.71 pp [−28.45, −24.96] | 6.45 m | 13,153 forward-pick refills compete with picks |
+| `realistic_combined` | 0.7712 | −20.65 pp [−22.84, −18.46] | 6.56 m | 4× waves + shared labor + 16,909 replenishments |
+
 ## Repository layout
 
 ```
@@ -593,8 +621,11 @@ python -m src.cli load-curve --workers 8     # where the warehouse tips over
 python -m src.cli loading-study --workers 8  # loading crew, cross-training & staging sweeps
 python -m src.cli slotting-study --workers 8 # 109-day horizon backtest & affinity slotting
 python -m src.cli ml3-study --workers 8      # ML-3 calibration & on-policy retraining study
+python -m src.cli routing-reslotting-study --workers 8  # Or-opt routing & rolling re-slotting
+python -m src.cli operations-study --workers 8          # waves, zones, shared labor & replenishment
 python -m src.cli replay-export tests/fixtures/replay_mini --out ./out  # offline 3D HTML
 python -m src.cli erp-import tests/fixtures/replay_mini --out ./out     # validate ERP CSVs
+python -m src.cli api --host 127.0.0.1 --port 8000                      # Starlette REST API
 python -m src.cli dashboard                  # 11-tab interactive Streamlit app
 pytest tests/                                # full test suite
 
@@ -634,10 +665,8 @@ Stated plainly, because a project that lists none has not looked:
 ## Future work
 
 Multi-retailer e-commerce demand calibration (small-basket 1–3 line profiles), field
-measurement of dock set-up and loading service times, and controlled end-to-end sweeps
-quantifying the Phase 5 operational extensions (rolling re-slotting cadence, reserve
-replenishment thresholds, zone boundaries, and shared inbound/outbound labor) against the
-Phase 1 and Phase 3 benchmarks.
+measurement of dock set-up and loading service times, and side-by-side synchronous 3D
+replay comparison of baseline vs optimised runs with congestion heat overlays.
 
 ---
 
@@ -1094,6 +1123,25 @@ yapılandırılabilir Faz 5 operasyonel uzantıları içerir:
   yuvarlanan yeniden yerleştirme (`src/policies/reslotting.py`), planlı dalga
   çizelgeleri, bölge (zone) toplama, paylaşımlı mal kabul/toplama iş gücü ve rezervden
   toplama yüzüne ikmal mekanizmaları.
+
+#### Faz 5 deney bulguları
+
+- **Çapraz koridor sayısına göre rota taraması (`reports/routing_benchmark.csv`, 300 tur/satır, 2.880 slot):**
+  Tek çapraz koridorda tüm yöntemler yine tam `%0,00` (`624,75 m`) iken, 3 çapraz koridorda
+  `s_shape` `360,87 m`, `nn_2opt` `311,90 m` (`−%13,57`), `nn_or_opt` `309,84 m` (`−%14,14`) ve
+  `congestion_aware` `309,82 m` (`−%14,15`) seviyesine iner; 4 çapraz koridorda tasarruf
+  `−%19,58`'e ulaşır.
+- **Maliyetli yuvarlanan yeniden yerleştirme (`reports/reslotting_study.csv`, 2.400 SKU, 42 gün):**
+  Durağan uzun dönemli SKU popülaritesi altında her hafta 14 günlük geçmiş pencereyle yer
+  değiştirmek gürültüyü kovalar: haftalık `25` bütçede (`144` taşıma, `3,74` saat emek) net
+  `−62,22` saat, sınırsız bütçede (`2.912` taşıma, `73,33` saat emek) ise `−279,95` saat
+  kaybedilir. Yuvarlanan re-slotting yalnızca gerçek talep rejimi kaymalarında kârlıdır.
+- **Operasyonel gerçekçilik taraması (`reports/operations_study.csv`, 3 CRN replikasyon, 6 hafta):**
+  Sürtünmesiz `baseline_opt` (`0,9777` zamanında, `7,78 m/satır`) üzerine gerçek saha kısıtları
+  eklendiğinde: `planned_waves_4x` `0,8902` (`−8,75 yp`), `planned_waves_2x` `0,8469` (`−13,08 yp`),
+  `zone_picking_2z` `0,8783` (`−9,94 yp`, `5.874` konsolidasyon olayı), `shared_labor` `0,8964`
+  (`−8,13 yp`, mal kabulde `907,6` saat), `replenishment` `0,7106` (`−26,71 yp`, `13.153` raf ikmali)
+  ve `realistic_combined` `0,7712` (`−20,65 yp`) olur.
 
 ### Sınırlar
 
