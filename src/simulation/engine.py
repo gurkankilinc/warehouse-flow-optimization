@@ -170,6 +170,7 @@ class PendingOrder:
     total_lines: int
     line_sku: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=object))
     remaining: list[int] = field(default_factory=list)
+    zone_remaining: list[list[int]] = field(default_factory=list)
     predicted_pick_s: float = 0.0
     risk_score: float = 0.0
     first_pick_s: float | None = None
@@ -318,6 +319,11 @@ def run_simulation(
             line_sku=skus if (event_log is not None or policies.replenishment_enabled) else np.empty(0, dtype=object),
             remaining=list(range(len(line_slot))),
         )
+        if slot_zone is not None:
+            zr: list[list[int]] = [[] for _ in range(effective_n_zones)]
+            for idx_line, s_idx in enumerate(line_slot):
+                zr[int(slot_zone[s_idx])].append(idx_line)
+            order.zone_remaining = zr
         all_orders.append(order)
 
     # Predicted pick time is scored for every order in one batched call.
@@ -384,6 +390,9 @@ def run_simulation(
     free_doors = [door_bin_id(i) for i in range(truck_cfg.n_docks)] if event_log is not None else []
     free_loaders = [f"LT{i + 1:02d}" for i in range(truck_cfg.n_load_teams)] if event_log is not None else []
     free_putaway = [f"PA{i + 1:02d}" for i in range(picking_cfg.n_putaway_workers)] if event_log is not None else []
+    zone_pending: list[list[PendingOrder]] = (
+        [[] for _ in range(effective_n_zones)] if slot_zone is not None else []
+    )
 
     def congestion_at(now_s: float) -> float:
         bucket = min(int(now_s / _CONGESTION_BUCKET_S), streams.congestion.size - 1)
@@ -399,16 +408,12 @@ def run_simulation(
         cutoff_created_s = _last_wave_s(now_s) if wave_hours else now_s
         if policies.zone_picking and picker_id is not None and slot_zone is not None:
             picker_zone = picker_id % effective_n_zones
-            ready_views = []
-            for o in pending_orders:
-                if (
-                    o.created_s <= cutoff_created_s
-                    and o.remaining
-                    and o.deadline_s <= now_s + release_horizon_s
-                ):
-                    z_rem = [i for i in o.remaining if slot_zone[o.line_slot[i]] == picker_zone]
-                    if z_rem:
-                        ready_views.append(_ZoneOrderView(o, z_rem))
+            z_queue = zone_pending[picker_zone]
+            ready_views = [
+                _ZoneOrderView(o, o.zone_remaining[picker_zone])
+                for o in z_queue
+                if o.created_s <= cutoff_created_s and o.deadline_s <= now_s + release_horizon_s
+            ]
             if not ready_views:
                 return None
             ordered = dispatch_fn(ready_views, now_s, policy_cfg)
@@ -434,6 +439,12 @@ def run_simulation(
         for order, line_idx in tour:
             taken = set(line_idx)
             order.remaining = [i for i in order.remaining if i not in taken]
+            if policies.zone_picking and picker_id is not None and slot_zone is not None:
+                pz = picker_id % effective_n_zones
+                rem_z = [i for i in order.zone_remaining[pz] if i not in taken]
+                order.zone_remaining[pz] = rem_z
+                if not rem_z and order in zone_pending[pz]:
+                    zone_pending[pz].remove(order)
             if order.first_pick_s is None:
                 order.first_pick_s = now_s
             order.tours_used += 1
@@ -516,18 +527,21 @@ def run_simulation(
                     else None
                 )
                 urgent_exists = False
-                for o in pending_orders:
-                    if (
+                if picker_zone is None:
+                    urgent_exists = any(
                         o.created_s <= cutoff_created_s
                         and o.remaining
                         and o.deadline_s <= now_s + release_horizon_s
                         and (o.deadline_s - now_s) <= 2.5 * 3600.0
-                    ):
-                        if picker_zone is None or any(
-                            slot_zone[o.line_slot[i]] == picker_zone for i in o.remaining
-                        ):
-                            urgent_exists = True
-                            break
+                        for o in pending_orders
+                    )
+                else:
+                    urgent_exists = any(
+                        o.created_s <= cutoff_created_s
+                        and o.deadline_s <= now_s + release_horizon_s
+                        and (o.deadline_s - now_s) <= 2.5 * 3600.0
+                        for o in zone_pending[picker_zone]
+                    )
                 if (not urgent_exists) or len(pending_putaways) >= 3:
                     row, arrival_s = pending_putaways.pop(0)
                     slot = sku_to_slot[row.sku_id]
@@ -723,6 +737,10 @@ def run_simulation(
             if delay > 0:
                 yield env.timeout(delay)
             pending_orders.append(order)
+            if slot_zone is not None:
+                for zid, z_lines in enumerate(order.zone_remaining):
+                    if z_lines:
+                        zone_pending[zid].append(order)
             if event_log is not None:
                 event_log.emit(
                     order.created_s,
