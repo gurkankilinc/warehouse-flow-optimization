@@ -64,6 +64,24 @@
     background: #1d2b3f; color: var(--text); border: 1px solid var(--border);
     padding: 5px 8px; border-radius: 5px; font-size: 12px;
   }
+  .control-row {
+    display: flex; align-items: center; gap: 8px; font-size: 12px; margin-bottom: 6px; cursor: pointer;
+  }
+  .control-row input[type="checkbox"] { accent-color: var(--amber); cursor: pointer; }
+  .field-label {
+    display: block; font-size: 10px; text-transform: uppercase; color: var(--muted);
+    letter-spacing: 0.04em; margin: 6px 0 3px 0;
+  }
+  aside select { width: 100%; font-size: 11px; }
+  #inspect-details {
+    margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px;
+    line-height: 1.5; color: var(--text);
+  }
+  #inspect-details .muted { color: var(--muted); }
+  #inspect-details .missed { color: var(--red); font-weight: 700; }
+  #inspect-details .ok { color: var(--green); }
+  #inspect-details .gold { color: var(--amber); }
   #clock { font-family: ui-monospace, monospace; font-size: 13px; min-width: 110px; text-align: right; }
   .help { font-size: 10px; color: var(--muted); }
 </style>
@@ -86,6 +104,25 @@
     <canvas id="viewport"></canvas>
     <aside>
       <div class="card">
+        <h3>Overlays</h3>
+        <label class="control-row">
+          <input id="chk-aisle-heat" type="checkbox" checked>
+          <span>Aisle Heatmap Floor Overlay</span>
+        </label>
+      </div>
+      <div class="card">
+        <h3>Order &amp; Truck Inspector</h3>
+        <label class="field-label" for="inspect-order">Order</label>
+        <select id="inspect-order">
+          <option value="">All orders (no filter)</option>
+        </select>
+        <label class="field-label" for="inspect-truck">Truck</label>
+        <select id="inspect-truck">
+          <option value="">All trucks (no filter)</option>
+        </select>
+        <div id="inspect-details"><span class="muted">Select an order or truck to highlight its bins, dock door, and path.</span></div>
+      </div>
+      <div class="card">
         <h3>Resources</h3>
         <div id="resource-list"></div>
       </div>
@@ -100,6 +137,7 @@
         <div class="legend-item"><span class="swatch" style="background:#34d399"></span>Putaway Worker</div>
         <div class="legend-item"><span class="swatch" style="background:#60a5fa"></span>Cold Zone Rack</div>
         <div class="legend-item"><span class="swatch" style="background:#fb923c"></span>High Pick Heat Bin</div>
+        <div class="legend-item"><span class="swatch" style="background:#fbbf24"></span>Inspected Order / Truck</div>
         <div class="help">Drag: orbit · Shift+Drag / Right-Drag: pan · Wheel: zoom</div>
       </div>
     </aside>
@@ -144,9 +182,22 @@
   const receiving = layout.receiving;
   const tracks = bundle.tracks || {};
   const pickEvents = bundle.bin_pick_events || [];
+  const aisleHeat = bundle.aisle_heat || [];
+  const orders = bundle.orders || [];
   const trucks = bundle.trucks || [];
   const stagingSeries = bundle.staging_series || [[0, 0]];
   const misses = bundle.misses || [];
+
+  const orderById = new Map();
+  for (const o of orders) orderById.set(o.order_id, o);
+  const truckById = new Map();
+  for (const tr of trucks) truckById.set(tr.tu_id, tr);
+
+  // Max total picks per aisle (for dynamic intensity normalization)
+  let maxAislePicksTotal = 1;
+  for (const ah of aisleHeat) {
+    if (ah.total_picks > maxAislePicksTotal) maxAislePicksTotal = ah.total_picks;
+  }
 
   // Compute world center for camera target.
   let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
@@ -215,15 +266,58 @@
     if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = 0.7; ctx.stroke(); }
   }
 
-  function drawBox(cx, cy, z0, wx, wy, hz, topCol, sideCol, edgeCol) {
+  function drawBox(cx, cy, z0, wx, wy, hz, topCol, sideCol, edgeCol, lineW) {
     const hx = wx * 0.5, hy = wy * 0.5, z1 = z0 + hz;
+    const lw = lineW || 0.7;
+    function q(pts, fill, stroke) {
+      const p = pts.map(([x, y, z]) => project(x, y, z));
+      if (p.some((v) => v === null)) return;
+      ctx.beginPath();
+      ctx.moveTo(p[0].sx, p[0].sy);
+      for (let i = 1; i < p.length; i++) ctx.lineTo(p[i].sx, p[i].sy);
+      ctx.closePath();
+      if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+      if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = lw; ctx.stroke(); }
+    }
     // Draw visible side faces based on yaw quadrant + top face.
     const vx = Math.sin(cam.yaw), vy = -Math.cos(cam.yaw);
-    if (vy < 0) drawQuad([[cx - hx, cy - hy, z0], [cx + hx, cy - hy, z0], [cx + hx, cy - hy, z1], [cx - hx, cy - hy, z1]], sideCol, edgeCol);
-    else drawQuad([[cx - hx, cy + hy, z0], [cx + hx, cy + hy, z0], [cx + hx, cy + hy, z1], [cx - hx, cy + hy, z1]], sideCol, edgeCol);
-    if (vx < 0) drawQuad([[cx - hx, cy - hy, z0], [cx - hx, cy + hy, z0], [cx - hx, cy + hy, z1], [cx - hx, cy - hy, z1]], sideCol, edgeCol);
-    else drawQuad([[cx + hx, cy - hy, z0], [cx + hx, cy + hy, z0], [cx + hx, cy + hy, z1], [cx + hx, cy - hy, z1]], sideCol, edgeCol);
-    drawQuad([[cx - hx, cy - hy, z1], [cx + hx, cy - hy, z1], [cx + hx, cy + hy, z1], [cx - hx, cy + hy, z1]], topCol, edgeCol);
+    if (vy < 0) q([[cx - hx, cy - hy, z0], [cx + hx, cy - hy, z0], [cx + hx, cy - hy, z1], [cx - hx, cy - hy, z1]], sideCol, edgeCol);
+    else q([[cx - hx, cy + hy, z0], [cx + hx, cy + hy, z0], [cx + hx, cy + hy, z1], [cx - hx, cy + hy, z1]], sideCol, edgeCol);
+    if (vx < 0) q([[cx - hx, cy - hy, z0], [cx - hx, cy + hy, z0], [cx - hx, cy + hy, z1], [cx - hx, cy - hy, z1]], sideCol, edgeCol);
+    else q([[cx + hx, cy - hy, z0], [cx + hx, cy + hy, z0], [cx + hx, cy + hy, z1], [cx + hx, cy - hy, z1]], sideCol, edgeCol);
+    q([[cx - hx, cy - hy, z1], [cx + hx, cy - hy, z1], [cx + hx, cy + hy, z1], [cx - hx, cy + hy, z1]], topCol, edgeCol);
+  }
+
+  function aisleFloorColor(ratio) {
+    const t = Math.max(0, Math.min(1, ratio));
+    const r = Math.round(56 + 199 * t);
+    const g = Math.round(189 - 95 * t);
+    const b = Math.round(248 - 208 * t);
+    const aFill = (0.08 + 0.34 * t).toFixed(3);
+    const aEdge = (0.20 + 0.55 * t).toFixed(3);
+    return [`rgba(${r},${g},${b},${aFill})`, `rgba(${r},${g},${b},${aEdge})`];
+  }
+
+  function drawPolyline3D(pts, stroke, width, dash) {
+    const proj = pts.map(([x, y, z]) => project(x, y, z)).filter((p) => p !== null);
+    if (proj.length < 2) return;
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(proj[0].sx, proj[0].sy);
+    for (let i = 1; i < proj.length; i++) ctx.lineTo(proj[i].sx, proj[i].sy);
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = width;
+    if (dash) ctx.setLineDash(dash);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function fmtOptTime(t) {
+    return t === null || t === undefined ? "—" : formatClock(t);
+  }
+
+  function escapeHtml(s) {
+    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   }
 
   function heatColor(ratio, isCold) {
@@ -280,7 +374,68 @@
   const scrubber = document.getElementById("scrubber");
   const speedSel = document.getElementById("speed");
   const clockEl = document.getElementById("clock");
+  const chkAisleHeat = document.getElementById("chk-aisle-heat");
+  const selOrder = document.getElementById("inspect-order");
+  const selTruck = document.getElementById("inspect-truck");
+  const inspectDetails = document.getElementById("inspect-details");
 
+  // Populate inspector dropdowns once on init (never rebuild inside rAF).
+  for (const o of orders) {
+    const opt = document.createElement("option");
+    opt.value = o.order_id;
+    opt.textContent = o.order_id + (o.missed_s !== null && o.missed_s !== undefined ? " [MISSED]" : "");
+    selOrder.appendChild(opt);
+  }
+  for (const tr of trucks) {
+    const opt = document.createElement("option");
+    opt.value = tr.tu_id;
+    opt.textContent = tr.tu_id + (tr.door_id ? ` (${tr.door_id})` : "");
+    selTruck.appendChild(opt);
+  }
+
+  let selectedOrderId = "";
+  let selectedTruckId = "";
+
+  function updateInspectorDetails() {
+    const parts = [];
+    if (selectedOrderId && orderById.has(selectedOrderId)) {
+      const o = orderById.get(selectedOrderId);
+      parts.push(`<div><strong class="gold">${escapeHtml(o.order_id)}</strong> · TU: ${escapeHtml(o.tu_id || "—")}</div>`);
+      parts.push(`<div>Created: ${fmtOptTime(o.created_s)} · Staged: ${fmtOptTime(o.staged_s)}</div>`);
+      parts.push(`<div>Loaded: ${fmtOptTime(o.loaded_s)} · Shipped: <span class="${o.shipped_s !== null ? "ok" : "muted"}">${fmtOptTime(o.shipped_s)}</span></div>`);
+      if (o.missed_s !== null && o.missed_s !== undefined) {
+        parts.push(`<div class="missed">Missed: ${fmtOptTime(o.missed_s)} (${escapeHtml(o.miss_cause || "UNKNOWN")})</div>`);
+      }
+      parts.push(`<div class="muted">WOs: ${escapeHtml((o.wo_ids || []).join(", ") || "—")} · Bins: ${(o.bin_indices || []).length}</div>`);
+    }
+    if (selectedTruckId && truckById.has(selectedTruckId)) {
+      const tr = truckById.get(selectedTruckId);
+      const trOrders = orders.filter((o) => o.tu_id === tr.tu_id);
+      const trBins = new Set();
+      for (const o of trOrders) for (const bi of (o.bin_indices || [])) trBins.add(bi);
+      if (parts.length) parts.push(`<div style="margin:6px 0;border-top:1px dashed var(--border)"></div>`);
+      parts.push(`<div><strong style="color:var(--blue)">${escapeHtml(tr.tu_id)}</strong> · Door: ${escapeHtml(tr.door_id || "—")}</div>`);
+      parts.push(`<div>Arr: ${fmtOptTime(tr.arrived_s)} · Dock: ${fmtOptTime(tr.docked_s)}</div>`);
+      parts.push(`<div>Load: ${fmtOptTime(tr.loading_s)} · Dep: ${fmtOptTime(tr.departed_s)}</div>`);
+      parts.push(`<div class="muted">Orders: ${trOrders.length} · Loaded: ${tr.orders_loaded} · Missed: ${tr.orders_missed} · Bins: ${trBins.size}</div>`);
+    }
+    if (!parts.length) {
+      inspectDetails.innerHTML = `<span class="muted">Select an order or truck to highlight its bins, dock door, and path.</span>`;
+    } else {
+      inspectDetails.innerHTML = parts.join("");
+    }
+  }
+
+  selOrder.addEventListener("change", () => {
+    selectedOrderId = selOrder.value;
+    updateInspectorDetails();
+  });
+  selTruck.addEventListener("change", () => {
+    selectedTruckId = selTruck.value;
+    updateInspectorDetails();
+  });
+
+  btnPlay.textContent = playing ? "Pause" : "Play";
   btnPlay.onclick = () => { playing = !playing; btnPlay.textContent = playing ? "Pause" : "Play"; };
   document.getElementById("btn-reset").onclick = () => {
     cam.yaw = -0.62; cam.pitch = 0.68; cam.dist = worldSpan * 1.45;
@@ -336,15 +491,75 @@
       "rgba(18, 28, 44, 0.75)", "rgba(56, 189, 248, 0.14)"
     );
 
+    // Count picks up to simTime
+    const binPicks = new Uint16Array(bins.length);
+    const aislePicksNow = new Map();
+    let totalPicks = 0;
+    for (const [ts, bidx] of pickEvents) {
+      if (ts <= simTime) {
+        binPicks[bidx]++;
+        totalPicks++;
+        const b = bins[bidx];
+        if (b) aislePicksNow.set(b.aisle, (aislePicksNow.get(b.aisle) || 0) + 1);
+      } else break;
+    }
+    let maxPicks = 1;
+    for (const b of bins) if (b.total_picks > maxPicks) maxPicks = b.total_picks;
+
+    // Aisle heatmap floor overlay (glowing corridor quads under racks)
+    if (chkAisleHeat && chkAisleHeat.checked && aisleHeat.length > 0) {
+      const corridorHalfW = Math.max(rackDepth * 1.15, 1.15);
+      for (const ah of aisleHeat) {
+        const picksNow = aislePicksNow.get(ah.aisle) || 0;
+        const ratio = picksNow / maxAislePicksTotal;
+        const [fillC, edgeC] = aisleFloorColor(ratio);
+        const y0 = ah.y_min - 0.8;
+        const y1 = ah.y_max + 0.8;
+        drawQuad(
+          [
+            [ah.x - corridorHalfW, y0, 0.015],
+            [ah.x + corridorHalfW, y0, 0.015],
+            [ah.x + corridorHalfW, y1, 0.015],
+            [ah.x - corridorHalfW, y1, 0.015],
+          ],
+          fillC,
+          edgeC
+        );
+        const pAisle = project(ah.x, y0 - 0.65, 0.05);
+        if (pAisle) {
+          ctx.fillStyle = picksNow > 0 ? "#fde68a" : "#64748b";
+          ctx.font = "bold 10px ui-monospace, monospace";
+          ctx.textAlign = "center";
+          ctx.fillText(`A${ah.aisle}`, pAisle.sx, pAisle.sy);
+        }
+      }
+    }
+
     // Cross aisles
     for (const ca of crossAisles) {
-      const p0 = project(minX - 2, ca.y, 0.02), p1 = project(maxX + 2, ca.y, 0.02);
+      const p0 = project(minX - 2, ca.y, 0.025), p1 = project(maxX + 2, ca.y, 0.025);
       if (p0 && p1) {
         ctx.beginPath(); ctx.moveTo(p0.sx, p0.sy); ctx.lineTo(p1.sx, p1.sy);
         ctx.strokeStyle = "rgba(245, 158, 11, 0.45)"; ctx.setLineDash([5, 4]); ctx.lineWidth = 1.2; ctx.stroke();
         ctx.setLineDash([]);
       }
     }
+
+    // Determine inspected order / truck highlights
+    const selOrderObj = selectedOrderId ? orderById.get(selectedOrderId) : null;
+    const selTruckObj = selectedTruckId ? truckById.get(selectedTruckId) : null;
+    const highlightBinsOrder = new Set(selOrderObj ? (selOrderObj.bin_indices || []) : []);
+    const highlightBinsTruck = new Set();
+    if (selTruckObj) {
+      for (const o of orders) {
+        if (o.tu_id === selTruckObj.tu_id) {
+          for (const bi of (o.bin_indices || [])) highlightBinsTruck.add(bi);
+        }
+      }
+    }
+    const highlightDoorId = (selTruckObj && selTruckObj.door_id) ||
+      (selOrderObj && selOrderObj.tu_id && truckById.has(selOrderObj.tu_id) ? truckById.get(selOrderObj.tu_id).door_id : null);
+    const pulse = 0.5 + 0.5 * Math.sin(now * 0.007);
 
     // Staging & Receiving zones
     const stCount = stagingAt(simTime);
@@ -356,7 +571,15 @@
     // Doors & active trucks
     const truckHtml = [];
     for (const d of doors) {
-      drawBox(d.x, d.y, 0, 2.4, 1.2, 0.25, "rgba(100,116,139,0.5)", "rgba(71,85,105,0.4)", "#94a3b8");
+      const isHlDoor = highlightDoorId && d.bin_id === highlightDoorId;
+      if (isHlDoor) {
+        drawBox(d.x, d.y, 0, 2.8, 1.5, 0.38,
+          `rgba(251,191,36,${(0.45 + 0.35 * pulse).toFixed(2)})`,
+          `rgba(245,158,11,${(0.35 + 0.3 * pulse).toFixed(2)})`,
+          "#22d3ee", 2.2);
+      } else {
+        drawBox(d.x, d.y, 0, 2.4, 1.2, 0.25, "rgba(100,116,139,0.5)", "rgba(71,85,105,0.4)", "#94a3b8");
+      }
     }
     for (const tr of trucks) {
       const active = tr.arrived_s !== null && simTime >= tr.arrived_s && (tr.departed_s === null || simTime <= tr.departed_s);
@@ -368,23 +591,17 @@
         const door = doors.find((d) => d.bin_id === tr.door_id);
         if (door) {
           const isLoad = state === "LOADING";
+          const isSelTr = selTruckObj && tr.tu_id === selTruckObj.tu_id;
           drawBox(door.x, door.y - 2.2, 0.1, 2.2, 3.8, 1.8,
             isLoad ? "rgba(245,158,11,0.85)" : "rgba(56,189,248,0.8)",
-            isLoad ? "rgba(217,119,6,0.7)" : "rgba(2,132,199,0.7)", "#e2e8f0");
+            isLoad ? "rgba(217,119,6,0.7)" : "rgba(2,132,199,0.7)",
+            isSelTr ? "#fde047" : "#e2e8f0",
+            isSelTr ? 2.2 : 0.7);
         }
       }
       truckHtml.push(`<div class="row"><span>${tr.tu_id}</span><span>${state} (${tr.orders_loaded})</span></div>`);
     }
     document.getElementById("truck-list").innerHTML = truckHtml.join("");
-
-    // Count picks up to simTime
-    const binPicks = new Uint16Array(bins.length);
-    let totalPicks = 0;
-    for (const [ts, bidx] of pickEvents) {
-      if (ts <= simTime) { binPicks[bidx]++; totalPicks++; } else break;
-    }
-    let maxPicks = 1;
-    for (const b of bins) if (b.total_picks > maxPicks) maxPicks = b.total_picks;
 
     // Sort bins back-to-front by projected depth for clean painter's order
     const binOrder = bins.map((b, i) => {
@@ -393,8 +610,53 @@
     }).filter((item) => item.d > 0).sort((a, b) => b.d - a.d);
 
     for (const { i, b } of binOrder) {
-      const [topC, sideC] = heatColor(binPicks[i] / maxPicks, b.section === "COLD");
-      drawBox(b.x, b.y, b.z, rackDepth, binWidth, binHeight * 0.85, topC, sideC, "rgba(15,23,42,0.45)");
+      const isOrderBin = highlightBinsOrder.has(i);
+      const isTruckBin = highlightBinsTruck.has(i);
+      if (isOrderBin) {
+        const edgeC = pulse > 0.5 ? "#fde047" : "#22d3ee";
+        drawBox(b.x, b.y, b.z, rackDepth * 1.12, binWidth * 1.12, binHeight * 0.92,
+          `rgba(251,191,36,${(0.65 + 0.3 * pulse).toFixed(2)})`,
+          `rgba(34,211,238,${(0.45 + 0.25 * pulse).toFixed(2)})`,
+          edgeC, 2.2);
+      } else if (isTruckBin) {
+        drawBox(b.x, b.y, b.z, rackDepth * 1.08, binWidth * 1.08, binHeight * 0.9,
+          `rgba(34,211,238,${(0.55 + 0.3 * pulse).toFixed(2)})`,
+          `rgba(14,165,233,${(0.4 + 0.25 * pulse).toFixed(2)})`,
+          "#fde047", 1.8);
+      } else {
+        const [topC, sideC] = heatColor(binPicks[i] / maxPicks, b.section === "COLD");
+        drawBox(b.x, b.y, b.z, rackDepth, binWidth, binHeight * 0.85, topC, sideC, "rgba(15,23,42,0.45)");
+      }
+    }
+
+    // Inspector 3D path polyline: picked bins -> staging -> assigned truck door
+    if (selOrderObj && (selOrderObj.bin_indices || []).length > 0) {
+      const pathPts = [];
+      for (const bi of selOrderObj.bin_indices) {
+        const b = bins[bi];
+        if (b) pathPts.push([b.x, b.y, b.z + binHeight + 0.35]);
+      }
+      pathPts.push([staging.x, staging.y, 1.4]);
+      if (selOrderObj.tu_id && truckById.has(selOrderObj.tu_id)) {
+        const doorId = truckById.get(selOrderObj.tu_id).door_id;
+        const door = doors.find((d) => d.bin_id === doorId);
+        if (door) pathPts.push([door.x, door.y, 1.2]);
+      }
+      drawPolyline3D(pathPts, `rgba(253,224,71,${(0.75 + 0.25 * pulse).toFixed(2)})`, 2.6, null);
+      drawPolyline3D(pathPts, "#22d3ee", 1.2, [6, 5]);
+      for (const [px, py, pz] of pathPts) {
+        const sp = project(px, py, pz);
+        if (sp) {
+          ctx.beginPath(); ctx.arc(sp.sx, sp.sy, 4.0, 0, Math.PI * 2);
+          ctx.fillStyle = "#fde047"; ctx.fill();
+          ctx.strokeStyle = "#0f172a"; ctx.lineWidth = 1; ctx.stroke();
+        }
+      }
+    } else if (selTruckObj && selTruckObj.door_id) {
+      const door = doors.find((d) => d.bin_id === selTruckObj.door_id);
+      if (door) {
+        drawPolyline3D([[staging.x, staging.y, 1.2], [door.x, door.y, 1.0]], "#22d3ee", 2.0, [6, 4]);
+      }
     }
 
     // Draw resource tracks & animated avatars

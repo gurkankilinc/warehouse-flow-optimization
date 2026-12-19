@@ -18,6 +18,8 @@ __all__ = [
     "write_replay_json",
     "render_replay_html",
     "export_replay_html",
+    "render_comparison_replay_html",
+    "export_comparison_replay_html",
 ]
 
 GEOMETRY_NOTE = (
@@ -29,6 +31,10 @@ _VIEWER_TEMPLATE = (
     Path(__file__).resolve().parents[2] / "app" / "viewer3d" / "viewer.html"
 )
 _BUNDLE_PLACEHOLDER = "__REPLAY_BUNDLE_JSON__"
+_COMPARE_TEMPLATE = (
+    Path(__file__).resolve().parents[2] / "app" / "viewer3d" / "compare_viewer.html"
+)
+_COMPARE_PLACEHOLDER = "__COMPARE_BUNDLE_JSON__"
 
 
 def _staging_series(events: pd.DataFrame) -> list[list[float | int]]:
@@ -87,6 +93,96 @@ def _miss_events(events: pd.DataFrame) -> list[dict[str, Any]]:
             }
         )
     return out
+
+
+def _aisle_heat(view_bins: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if not view_bins:
+        return []
+    grouped: dict[int, list[dict[str, Any]]] = {}
+    for b in view_bins:
+        aisle = int(b["aisle"])
+        grouped.setdefault(aisle, []).append(b)
+    totals = {
+        aisle: int(sum(int(b.get("total_picks", 0)) for b in items))
+        for aisle, items in grouped.items()
+    }
+    max_picks = max(1, max(totals.values(), default=0))
+    out: list[dict[str, Any]] = []
+    for aisle in sorted(grouped):
+        items = grouped[aisle]
+        mean_x = sum(float(b["x"]) for b in items) / len(items)
+        min_y = min(float(b["y"]) for b in items)
+        max_y = max(float(b["y"]) for b in items)
+        total = totals[aisle]
+        out.append(
+            {
+                "aisle": int(aisle),
+                "x": round(mean_x, 3),
+                "y_min": round(min_y, 3),
+                "y_max": round(max_y, 3),
+                "total_picks": total,
+                "intensity": round(total / max_picks, 4),
+            }
+        )
+    return out
+
+
+def _order_summaries(
+    events: pd.DataFrame,
+    bin_index: dict[str, int],
+) -> list[dict[str, Any]]:
+    ord_rows = events[events["order_id"].notna()].sort_values("seq")
+    if ord_rows.empty:
+        return []
+    summaries: list[dict[str, Any]] = []
+    for order_id in sorted(str(v) for v in ord_rows["order_id"].unique()):
+        grp = ord_rows[ord_rows["order_id"] == order_id]
+
+        def _first_time(ev_type: str) -> float | None:
+            sub = grp[grp["type"] == ev_type]
+            return round(float(sub["t_s"].iloc[0]), 3) if not sub.empty else None
+
+        tu_vals = [str(v) for v in grp["tu_id"].dropna().tolist()]
+        tu_id = tu_vals[-1] if tu_vals else None
+
+        missed = grp[grp["type"] == "ORDER_MISSED"]
+        miss_cause = ""
+        if not missed.empty:
+            raw_ex = missed["extra"].iloc[-1]
+            if isinstance(raw_ex, str) and raw_ex:
+                try:
+                    ex = json.loads(raw_ex)
+                except ValueError:
+                    ex = {}
+                if isinstance(ex, dict) and ex.get("cause") is not None:
+                    miss_cause = str(ex["cause"])
+
+        wo_ids = sorted({str(v) for v in grp["wo_id"].dropna().tolist()})
+
+        pick_rows = grp[(grp["type"] == "TASK_CONFIRMED") & (grp["wo_type"] == "PICK")]
+        bin_indices: list[int] = []
+        seen_bins: set[int] = set()
+        for bid in pick_rows["bin_id"].dropna().tolist():
+            bidx = bin_index.get(str(bid))
+            if bidx is not None and bidx not in seen_bins:
+                seen_bins.add(bidx)
+                bin_indices.append(int(bidx))
+
+        summaries.append(
+            {
+                "order_id": order_id,
+                "tu_id": tu_id,
+                "created_s": _first_time("ORDER_CREATED"),
+                "staged_s": _first_time("ORDER_STAGED"),
+                "loaded_s": _first_time("ORDER_LOADED"),
+                "shipped_s": _first_time("ORDER_SHIPPED"),
+                "missed_s": _first_time("ORDER_MISSED"),
+                "miss_cause": miss_cause,
+                "wo_ids": wo_ids,
+                "bin_indices": bin_indices,
+            }
+        )
+    return summaries
 
 
 def build_replay_bundle(
@@ -169,6 +265,8 @@ def build_replay_bundle(
 
     tracks = build_tracks(ordered, layout)
     misses = _miss_events(ordered)
+    aisle_heat = _aisle_heat(view_bins)
+    orders = _order_summaries(ordered, bin_index)
     shipped_n = int((ordered["type"] == "ORDER_SHIPPED").sum())
     created_n = int((ordered["type"] == "ORDER_CREATED").sum())
 
@@ -189,6 +287,8 @@ def build_replay_bundle(
             "bins": view_bins,
         },
         "bin_pick_events": bin_pick_events,
+        "aisle_heat": aisle_heat,
+        "orders": orders,
         "tracks": tracks,
         "trucks": _truck_intervals(ordered),
         "staging_series": _staging_series(ordered),
@@ -245,10 +345,76 @@ def export_replay_html(
     return out
 
 
+def render_comparison_replay_html(
+    left_bundle: dict[str, Any],
+    right_bundle: dict[str, Any],
+    *,
+    left_label: str = "Baseline",
+    right_label: str = "Optimised",
+    template_path: Path | str | None = None,
+) -> str:
+    """Render a self-contained dual-canvas side-by-side 3D comparison HTML document."""
+    tpl_path = Path(template_path) if template_path is not None else _COMPARE_TEMPLATE
+    template = tpl_path.read_text(encoding="utf-8")
+    if _COMPARE_PLACEHOLDER not in template:
+        raise ValueError(f"Template {tpl_path} missing placeholder {_COMPARE_PLACEHOLDER}")
+
+    compare_payload = {
+        "geometry_note": GEOMETRY_NOTE,
+        "left_label": left_label,
+        "right_label": right_label,
+        "left": left_bundle,
+        "right": right_bundle,
+        "t_min": min(float(left_bundle.get("t_min", 0.0)), float(right_bundle.get("t_min", 0.0))),
+        "t_max": max(float(left_bundle.get("t_max", 0.0)), float(right_bundle.get("t_max", 0.0))),
+    }
+    payload = json.dumps(compare_payload, sort_keys=True, separators=(",", ":")).replace(
+        "</", "<\\/"
+    )
+    return template.replace(_COMPARE_PLACEHOLDER, payload, 1)
+
+
+def export_comparison_replay_html(
+    left_bundle: dict[str, Any],
+    right_bundle: dict[str, Any],
+    output_path: Path | str,
+    *,
+    left_label: str = "Baseline",
+    right_label: str = "Optimised",
+    template_path: Path | str | None = None,
+) -> Path:
+    """Write a self-contained offline dual-canvas comparison 3D replay HTML viewer."""
+    rendered = render_comparison_replay_html(
+        left_bundle,
+        right_bundle,
+        left_label=left_label,
+        right_label=right_label,
+        template_path=template_path,
+    )
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(rendered, encoding="utf-8")
+    return out
+
+
+def _load_bundle_from_dir(in_dir: Path) -> dict[str, Any]:
+    ev_path = in_dir / "events.parquet"
+    if not ev_path.exists():
+        ev_path = in_dir / "events.jsonl"
+    events = read_events(ev_path)
+    layout = json.loads((in_dir / "layout.json").read_text(encoding="utf-8"))
+    meta_path = in_dir / "run_meta.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
+    return build_replay_bundle(events, layout, meta)
+
+
 def _build_cli() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Export replay.json and offline replay.html.")
     p.add_argument("input_dir", type=Path, help="Folder with events.parquet/.jsonl, layout.json, run_meta.json")
     p.add_argument("--out", type=Path, default=None, help="Output directory (defaults to input_dir)")
+    p.add_argument("--compare", type=Path, default=None, help="Second run directory for side-by-side compare_replay.html")
+    p.add_argument("--left-label", type=str, default="Baseline", help="Label for left/primary run in comparison viewer")
+    p.add_argument("--right-label", type=str, default="Optimised", help="Label for right/--compare run in comparison viewer")
     return p
 
 
@@ -257,18 +423,21 @@ def main(argv: list[str] | None = None) -> None:
     in_dir: Path = args.input_dir
     out_dir: Path = args.out or in_dir
 
-    ev_path = in_dir / "events.parquet"
-    if not ev_path.exists():
-        ev_path = in_dir / "events.jsonl"
-    events = read_events(ev_path)
-    layout = json.loads((in_dir / "layout.json").read_text(encoding="utf-8"))
-    meta_path = in_dir / "run_meta.json"
-    meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
-
-    bundle = build_replay_bundle(events, layout, meta)
+    bundle = _load_bundle_from_dir(in_dir)
     json_path = write_replay_json(bundle, out_dir / "replay.json")
     html_path = export_replay_html(bundle, out_dir / "replay.html")
-    print(f"Wrote {json_path} and {html_path}")
+    if args.compare is not None:
+        right_bundle = _load_bundle_from_dir(args.compare)
+        cmp_path = export_comparison_replay_html(
+            bundle,
+            right_bundle,
+            out_dir / "compare_replay.html",
+            left_label=args.left_label,
+            right_label=args.right_label,
+        )
+        print(f"Wrote {json_path}, {html_path}, and {cmp_path}")
+    else:
+        print(f"Wrote {json_path} and {html_path}")
 
 
 if __name__ == "__main__":
