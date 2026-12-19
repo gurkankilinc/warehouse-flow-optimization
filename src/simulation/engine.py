@@ -114,9 +114,12 @@ class Policies:
     wave_schedule_h: tuple[float, ...] | None = None
     zone_picking: bool = False
     n_zones: int = 2
+    zone_strategy: str = "contiguous"
     zone_consolidation_s: float = 45.0
     shared_putaway_labor: bool = False
     replenishment_enabled: bool = False
+    proactive_replenishment: bool = False
+    replenishment_threshold_ratio: float = 0.40
     pick_face_capacity_units: float = 80.0
     replenishment_time_s: float = 120.0
 
@@ -254,13 +257,52 @@ def run_simulation(
     effective_n_zones = 1
     slot_zone: np.ndarray | None = None
     if policies.zone_picking:
+        if policies.zone_strategy not in ("contiguous", "load_balanced"):
+            raise ValueError(
+                f"Unknown zone_strategy {policies.zone_strategy!r}; "
+                "expected 'contiguous' or 'load_balanced'."
+            )
         unique_aisles = np.sort(np.unique(slot_aisle))
         n_aisles = max(int(unique_aisles.size), 1)
         effective_n_zones = max(1, min(int(policies.n_zones), n_aisles))
         aisle_to_zone: dict[int, int] = {}
-        for zid, grp in enumerate(np.array_split(unique_aisles, effective_n_zones)):
-            for a in grp:
-                aisle_to_zone[int(a)] = zid
+        if policies.zone_strategy == "contiguous":
+            for zid, grp in enumerate(np.array_split(unique_aisles, effective_n_zones)):
+                for a in grp:
+                    aisle_to_zone[int(a)] = zid
+        else:
+            aisle_weights: dict[int, float] = {int(a): 0.0 for a in unique_aisles}
+            sa = policies.slot_assignment
+            use_score = (
+                "score" in sa.columns
+                and float(pd.to_numeric(sa["score"], errors="coerce").fillna(0.0).clip(lower=0.0).sum()) > 0.0
+            )
+            dock_distances = (
+                slots["dock_distance"].to_numpy(dtype=float)
+                if "dock_distance" in slots.columns
+                else None
+            )
+            if use_score:
+                for row in sa.itertuples(index=False):
+                    s_idx = slot_index[row.slot_id]
+                    raw_val = float(row.score)
+                    w = max(0.0, raw_val) if math.isfinite(raw_val) else 0.0
+                    aisle_weights[int(slot_aisle[s_idx])] += w
+            else:
+                for row in sa.itertuples(index=False):
+                    s_idx = slot_index[row.slot_id]
+                    dist_val = float(dock_distances[s_idx]) if dock_distances is not None else 0.0
+                    aisle_weights[int(slot_aisle[s_idx])] += 1.0 / (1.0 + max(0.0, dist_val))
+
+            sorted_aisles = sorted(
+                (int(a) for a in unique_aisles),
+                key=lambda a: (-aisle_weights[a], a),
+            )
+            zone_weights = [0.0] * effective_n_zones
+            for a in sorted_aisles:
+                zid = min(range(effective_n_zones), key=lambda z: (zone_weights[z], z))
+                aisle_to_zone[a] = zid
+                zone_weights[zid] += aisle_weights[a]
         slot_zone = np.array([aisle_to_zone[int(a)] for a in slot_aisle], dtype=int)
 
     wave_hours = tuple(sorted(policies.wave_schedule_h)) if policies.wave_schedule_h else ()
@@ -387,6 +429,21 @@ def run_simulation(
         else {}
     )
     replenishment_times: list[float] = []
+    replen_in_flight: set[str] = set()
+    proactive_replen_times: list[float] = []
+    stockout_replen_times: list[float] = []
+
+    def _bg_replenish(sku_id: str, cap_u: float):
+        try:
+            with putaway_crew.request() as req:
+                yield req
+                yield env.timeout(policies.replenishment_time_s)
+            forward_stock[sku_id] = forward_stock.get(sku_id, 0.0) + cap_u
+            now_t = env.now
+            replenishment_times.append(now_t)
+            proactive_replen_times.append(now_t)
+        finally:
+            replen_in_flight.discard(sku_id)
     free_doors = [door_bin_id(i) for i in range(truck_cfg.n_docks)] if event_log is not None else []
     free_loaders = [f"LT{i + 1:02d}" for i in range(truck_cfg.n_load_teams)] if event_log is not None else []
     free_putaway = [f"PA{i + 1:02d}" for i in range(picking_cfg.n_putaway_workers)] if event_log is not None else []
@@ -683,25 +740,59 @@ def run_simulation(
                 )
 
             if policies.replenishment_enabled:
-                replen_needed = 0
                 cap_units = max(float(policies.pick_face_capacity_units), 1.0)
-                for order, line_idx in tour:
-                    for idx in line_idx:
-                        sku = str(order.line_sku[idx])
-                        units = float(order.line_units[idx])
+                if not policies.proactive_replenishment:
+                    replen_needed = 0
+                    for order, line_idx in tour:
+                        for idx in line_idx:
+                            sku = str(order.line_sku[idx])
+                            units = float(order.line_units[idx])
+                            forward_stock[sku] = forward_stock.get(sku, cap_units) - units
+                            while forward_stock[sku] < 0.0:
+                                forward_stock[sku] += cap_units
+                                replen_needed += 1
+                                replenishment_times.append(env.now)
+                                stockout_replen_times.append(env.now)
+                    if replen_needed > 0:
+                        if policies.shared_putaway_labor:
+                            yield env.timeout(replen_needed * policies.replenishment_time_s)
+                        else:
+                            for _ in range(replen_needed):
+                                with putaway_crew.request() as req:
+                                    yield req
+                                    yield env.timeout(policies.replenishment_time_s)
+                else:
+                    threshold_units = float(policies.replenishment_threshold_ratio) * cap_units
+                    consumed_by_sku: dict[str, float] = {}
+                    for order, line_idx in tour:
+                        for idx in line_idx:
+                            sku = str(order.line_sku[idx])
+                            consumed_by_sku[sku] = (
+                                consumed_by_sku.get(sku, 0.0) + float(order.line_units[idx])
+                            )
+
+                    emergency_needed = 0
+                    for sku, units in consumed_by_sku.items():
                         forward_stock[sku] = forward_stock.get(sku, cap_units) - units
                         while forward_stock[sku] < 0.0:
                             forward_stock[sku] += cap_units
-                            replen_needed += 1
+                            emergency_needed += 1
                             replenishment_times.append(env.now)
-                if replen_needed > 0:
-                    if policies.shared_putaway_labor:
-                        yield env.timeout(replen_needed * policies.replenishment_time_s)
-                    else:
-                        for _ in range(replen_needed):
-                            with putaway_crew.request() as req:
-                                yield req
-                                yield env.timeout(policies.replenishment_time_s)
+                            stockout_replen_times.append(env.now)
+
+                    if emergency_needed > 0:
+                        if policies.shared_putaway_labor:
+                            yield env.timeout(emergency_needed * policies.replenishment_time_s)
+                        else:
+                            for _ in range(emergency_needed):
+                                with putaway_crew.request() as req:
+                                    yield req
+                                    yield env.timeout(policies.replenishment_time_s)
+
+                    for sku in consumed_by_sku:
+                        if forward_stock[sku] <= threshold_units and sku not in replen_in_flight:
+                            replen_in_flight.add(sku)
+                            env.process(_bg_replenish(sku, cap_units))
 
             for order, _ in tour:
                 if order.remaining or order.staged_s is not None:
@@ -1157,6 +1248,8 @@ def run_simulation(
         sim_cfg, picking_cfg, truck_cfg,
         cross_train_records=cross_train_records if policies.cross_train_loading else None,
         replenishment_times=replenishment_times,
+        proactive_replen_times=proactive_replen_times,
+        stockout_replen_times=stockout_replen_times,
         consolidation_times=consolidation_times,
         shared_putaway_records=shared_putaway_records,
     )
@@ -1335,6 +1428,8 @@ def _collect_results(
     truck_cfg: TruckConfig,
     cross_train_records: list[tuple[float, float]] | None = None,
     replenishment_times: list[float] | None = None,
+    proactive_replen_times: list[float] | None = None,
+    stockout_replen_times: list[float] | None = None,
     consolidation_times: list[float] | None = None,
     shared_putaway_records: list[tuple[float, float, float]] | None = None,
 ) -> SimulationResult:
@@ -1407,6 +1502,8 @@ def _collect_results(
         orders_df, tours_df, trucks_df, putaway_df, sim_cfg, picking_cfg, truck_cfg,
         cross_train_records=cross_train_records,
         replenishment_times=replenishment_times,
+        proactive_replen_times=proactive_replen_times,
+        stockout_replen_times=stockout_replen_times,
         consolidation_times=consolidation_times,
         shared_putaway_records=shared_putaway_records,
     )
@@ -1425,6 +1522,8 @@ def _compute_kpis(
     truck_cfg: TruckConfig,
     cross_train_records: list[tuple[float, float]] | None = None,
     replenishment_times: list[float] | None = None,
+    proactive_replen_times: list[float] | None = None,
+    stockout_replen_times: list[float] | None = None,
     consolidation_times: list[float] | None = None,
     shared_putaway_records: list[tuple[float, float, float]] | None = None,
 ) -> dict:
@@ -1526,6 +1625,16 @@ def _compute_kpis(
         if replenishment_times
         else []
     )
+    proactive_measured = (
+        [t for t in proactive_replen_times if warmup_s <= t <= end_s]
+        if proactive_replen_times
+        else []
+    )
+    stockout_measured = (
+        [t for t in stockout_replen_times if warmup_s <= t <= end_s]
+        if stockout_replen_times
+        else []
+    )
     cons_measured = (
         [t for t in consolidation_times if warmup_s <= t <= end_s]
         if consolidation_times
@@ -1537,6 +1646,8 @@ def _compute_kpis(
         else []
     )
     kpis["replenishment_tasks"] = int(len(rep_measured))
+    kpis["proactive_replenishments"] = int(len(proactive_measured))
+    kpis["stockout_replenishments"] = int(len(stockout_measured))
     kpis["consolidation_events"] = int(len(cons_measured))
     kpis["shared_putaway_hours"] = float(sum(d for _, d, _ in pa_measured) / 3600.0)
     kpis["putaway_wait_mean_s"] = (
