@@ -18,7 +18,7 @@ import pandas as pd
 import uvicorn
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse
+from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from starlette.routing import Route
 
 from config import CONFIG, PickingConfig, SimulationConfig, TruckConfig, WarehouseConfig
@@ -35,7 +35,7 @@ from src.simulation.warehouse import build_slots
 
 __all__ = ["API_VERSION", "app", "create_app", "main"]
 
-API_VERSION = "0.5.0"
+API_VERSION = "1.0.0"
 _ROOT = Path(__file__).resolve().parents[2]
 _MINI_FIXTURE_DIR = _ROOT / "tests" / "fixtures" / "replay_mini"
 _SUPPORTED_ROUTING_METHODS = ("s_shape", "nn_2opt", "nn_or_opt", "congestion_aware")
@@ -298,6 +298,33 @@ def _build_openapi_schema() -> dict[str, Any]:
                     },
                 }
             },
+            "/reports/executive": {
+                "get": {
+                    "summary": "Generate standalone executive report (HTML, Markdown, or JSON)",
+                    "parameters": [
+                        {
+                            "name": "lang",
+                            "in": "query",
+                            "required": False,
+                            "schema": {"type": "string", "enum": ["en", "tr"], "default": "en"},
+                        },
+                        {
+                            "name": "format",
+                            "in": "query",
+                            "required": False,
+                            "schema": {
+                                "type": "string",
+                                "enum": ["html", "md", "json"],
+                                "default": "html",
+                            },
+                        },
+                    ],
+                    "responses": {
+                        "200": {"description": "Executive report in requested format"},
+                        "422": {"description": "Invalid lang or format query parameter"},
+                    },
+                }
+            },
         },
     }
 
@@ -311,6 +338,7 @@ async def health(request: Request) -> JSONResponse:
         "/optimize/route",
         "/erp/validate",
         "/simulate/whatif",
+        "/reports/executive",
     ]
     return JSONResponse({"status": "ok", "version": API_VERSION, "endpoints": endpoints})
 
@@ -347,6 +375,7 @@ async def docs(request: Request) -> HTMLResponse:
     <div class="endpoint"><span class="method">POST</span><code>/optimize/route</code> &mdash; Pick-tour routing optimization</div>
     <div class="endpoint"><span class="method">POST</span><code>/erp/validate</code> &mdash; Validate ERP master &amp; delivery tables</div>
     <div class="endpoint"><span class="method">POST</span><code>/simulate/whatif</code> &mdash; Paired baseline vs custom simulation &amp; ROI</div>
+    <div class="endpoint"><span class="method">GET</span><code>/reports/executive</code> &mdash; Standalone HTML/Markdown/JSON executive summary report</div>
   </div>
   <script src="https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js"></script>
   <script>
@@ -1035,6 +1064,28 @@ async def simulate_whatif(request: Request) -> JSONResponse:
         return _validation_error(str(exc))
 
 
+async def executive_report(request: Request):
+    from src.reporting.executive import (
+        build_executive_report_data,
+        render_executive_html,
+        render_executive_markdown,
+    )
+
+    lang = request.query_params.get("lang", "en").lower()
+    fmt = request.query_params.get("format", "html").lower()
+    if lang not in ("en", "tr"):
+        return _validation_error(f"Invalid lang '{lang}'. Supported: ['en', 'tr']")
+    if fmt not in ("html", "md", "json"):
+        return _validation_error(f"Invalid format '{fmt}'. Supported: ['html', 'md', 'json']")
+
+    data = build_executive_report_data()
+    if fmt == "json":
+        return JSONResponse(_json_safe(data))
+    if fmt == "md":
+        return PlainTextResponse(render_executive_markdown(data, lang=lang), media_type="text/markdown")
+    return HTMLResponse(render_executive_html(data, lang=lang))
+
+
 def create_app() -> Starlette:
     """Build and configure the Starlette ASGI application."""
     routes = [
@@ -1045,6 +1096,7 @@ def create_app() -> Starlette:
         Route("/optimize/route", optimize_route, methods=["POST"]),
         Route("/erp/validate", erp_validate, methods=["POST"]),
         Route("/simulate/whatif", simulate_whatif, methods=["POST"]),
+        Route("/reports/executive", executive_report, methods=["GET"]),
     ]
     return Starlette(debug=False, routes=routes)
 

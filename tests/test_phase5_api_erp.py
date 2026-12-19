@@ -112,8 +112,8 @@ def test_health_openapi_and_docs():
     assert status == 200
     data = json.loads(raw)
     assert data["status"] == "ok"
-    assert data["version"] == "0.5.0"
-    for route in ("/health", "/openapi.json", "/docs", "/optimize/slotting", "/optimize/route", "/erp/validate", "/simulate/whatif"):
+    assert data["version"] == "1.0.0"
+    for route in ("/health", "/openapi.json", "/docs", "/optimize/slotting", "/optimize/route", "/erp/validate", "/simulate/whatif", "/reports/executive"):
         assert route in data["endpoints"]
 
     status, _, raw = call_asgi(app, "GET", "/openapi.json")
@@ -122,6 +122,7 @@ def test_health_openapi_and_docs():
     assert spec["openapi"] == "3.1.0"
     assert "/optimize/slotting" in spec["paths"]
     assert "/simulate/whatif" in spec["paths"]
+    assert "/reports/executive" in spec["paths"]
 
     status, headers, raw = call_asgi(app, "GET", "/docs")
     assert status == 200
