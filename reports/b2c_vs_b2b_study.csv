@@ -1,0 +1,9 @@
+profile,policy,on_time_rate,distance_per_line_m,mean_orders_per_tour,picker_utilisation,delta_on_time_vs_baseline,delta_dist_pct_vs_baseline
+B2B_wholesale,baseline,0.939983,9.462277,3.295692,0.602212,0.0,0.0
+B2B_wholesale,triage_only,0.943641,9.606401,2.342575,0.605187,0.003658,1.523141
+B2B_wholesale,batch_route_only,0.940648,8.723695,2.61944,0.59195,0.000665,-7.805541
+B2B_wholesale,full_optimised,0.984705,8.803026,2.303197,0.593625,0.044722,-6.967153
+B2C_ecommerce,baseline,0.899579,8.077918,18.831707,0.130799,0.0,0.0
+B2C_ecommerce,triage_only,0.900325,7.984983,18.878049,0.130312,0.000746,-1.150488
+B2C_ecommerce,batch_route_only,0.898614,8.819699,9.69131,0.146015,-0.000965,9.182826
+B2C_ecommerce,full_optimised,0.904449,9.139505,7.871185,0.152619,0.00487,13.141837
