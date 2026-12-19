@@ -538,6 +538,25 @@ STRINGS: dict[str, dict[str, str]] = {
     "erp_dl_export": {"tr": "Optimize ERP Çıktılarını İndir (ZIP)", "en": "Download Optimised ERP Outputs (ZIP)"},
     "erp_replay_h": {"tr": "İçe Aktarılan Verinin 3B Tekrarı", "en": "3D Replay of Imported Operations"},
     "erp_slotting_preview_h": {"tr": "Önerilen yeni raf atamaları (ilk 50)", "en": "Recommended slot assignments (top 50)"},
+    "rs_phase6_h": {
+        "tr": "Faz 6 darboğaz iyileştirmeleri ve B2C vs B2B kıyaslaması",
+        "en": "Phase 6 bottleneck remediation & B2C vs B2B profile study",
+    },
+    "rs_phase6_help": {
+        "tr": "Yük dengeli bölgeleme (load_balanced), proaktif (s, S) raf ikmali ve "
+              "küçük sepetli e-ticaret (B2C) ile toptancı (B2B) profillerinin karşılaştırması.",
+        "en": "Load-balanced zoning, proactive (s, S) forward-pick replenishment, and "
+              "small-basket B2C e-commerce vs B2B wholesale policy comparison.",
+    },
+    "rs_exec_report_h": {"tr": "Yönetici Raporu İndir", "en": "Export Executive Report"},
+    "rs_exec_dl_html": {"tr": "HTML Yönetici Raporu (SVG Grafikli)", "en": "Download Executive HTML Report"},
+    "rs_exec_dl_md": {"tr": "Markdown Yönetici Raporu", "en": "Download Executive Markdown Report"},
+    "r3d_build_compare": {"tr": "Yan Yana 3B Karşılaştırma Üret", "en": "Generate Side-by-Side 3D Comparison"},
+    "r3d_dl_compare": {"tr": "compare_replay.html İndir", "en": "Download compare_replay.html"},
+    "cold_start_note": {
+        "tr": "Hafif demo modu aktif (önbellekte eğitilmiş LightGBM modeli yok).",
+        "en": "Lightweight cold-start mode active (no cached LightGBM bundle found).",
+    },
 }
 
 

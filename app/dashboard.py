@@ -54,6 +54,7 @@ from src.policies.routing import build_distance_matrix, route_nn_2opt, route_s_s
 from src.policies.slotting import abc_xyz_classes  # noqa: E402
 from src.simulation.generate import load_dataset  # noqa: E402
 
+from app.cold_start import build_lightweight_context
 from app.erp_workflow import (
     build_erp_template_zip,
     load_erp_uploads,
@@ -62,9 +63,15 @@ from app.erp_workflow import (
 from app.i18n import LANGUAGES, t  # noqa: E402
 from app.svg_map import render_journey_svg  # noqa: E402
 from app.whatif import (  # noqa: E402
+    build_dashboard_comparison_replay_html,
     build_dashboard_replay_html,
     compute_roi,
     run_whatif_comparison,
+)
+from src.reporting.executive import (  # noqa: E402
+    build_executive_report_data,
+    render_executive_html,
+    render_executive_markdown,
 )
 from app.theme import (  # noqa: E402
     CSS,
@@ -99,14 +106,17 @@ def get_tables():
 def get_context():
     import joblib
 
-    if not CONTEXT_CACHE.exists():
-        return None
+    if CONTEXT_CACHE.exists():
+        try:
+            context = joblib.load(CONTEXT_CACHE)
+            if not context.tables:
+                context.tables = get_tables()
+            return context
+        except Exception:  # noqa: BLE001 - fall back to cold-start context
+            pass
     try:
-        context = joblib.load(CONTEXT_CACHE)
-        if not context.tables:
-            context.tables = get_tables()
-        return context
-    except Exception:  # noqa: BLE001 - a stale cache must not break the page
+        return build_lightweight_context(get_tables())
+    except Exception:  # noqa: BLE001 - surface missing artefacts only if fallback fails
         return None
 
 
@@ -1190,6 +1200,39 @@ def view_results(lang: str, tables, context):
                 st.markdown(f"*{title}*")
                 st.dataframe(df.round(4), use_container_width=True, hide_index=True)
 
+    # ---------------- phase 6 bottleneck remediation & B2C vs B2B ----------------
+    phase6_tables = [
+        ("Darboğaz iyileştirme (dengeli bölge & proaktif ikmal)" if tr else "Bottleneck remediation (balanced zones & proactive s,S)", "bottleneck_remediation.csv"),
+        ("B2C e-ticaret vs B2B toptancı profili" if tr else "B2C e-commerce vs B2B wholesale profile study", "b2c_vs_b2b_study.csv"),
+    ]
+    available_p6 = [(title, get_report(fname)) for title, fname in phase6_tables]
+    if any(df is not None for _, df in available_p6):
+        st.divider()
+        st.markdown(f"#### {t('rs_phase6_h', lang)}")
+        st.caption(t("rs_phase6_help", lang))
+        for title, df in available_p6:
+            if df is not None:
+                st.markdown(f"*{title}*")
+                st.dataframe(df.round(4), use_container_width=True, hide_index=True)
+
+    # ---------------- standalone executive report export ----------------
+    st.divider()
+    st.markdown(f"#### {t('rs_exec_report_h', lang)}")
+    exec_data = build_executive_report_data()
+    ex1, ex2 = st.columns(2)
+    ex1.download_button(
+        t("rs_exec_dl_html", lang),
+        data=render_executive_html(exec_data, lang=lang).encode("utf-8"),
+        file_name=f"executive_report_{lang}.html",
+        mime="text/html",
+    )
+    ex2.download_button(
+        t("rs_exec_dl_md", lang),
+        data=render_executive_markdown(exec_data, lang=lang).encode("utf-8"),
+        file_name=f"executive_report_{lang}.md",
+        mime="text/markdown",
+    )
+
 
 @st.cache_data(show_spinner=False)
 def _cached_whatif(
@@ -1205,8 +1248,10 @@ def _cached_whatif(
     cross_train_loading: bool,
     use_planned_waves: bool,
     zone_picking: bool,
+    zone_strategy: str,
     shared_putaway_labor: bool,
     replenishment_enabled: bool,
+    proactive_replenishment: bool,
     eval_days: int,
 ):
     tables = get_tables()
@@ -1226,16 +1271,20 @@ def _cached_whatif(
         cross_train_loading=cross_train_loading,
         wave_schedule_h=(6.0, 10.0, 14.0, 18.0) if use_planned_waves else None,
         zone_picking=zone_picking,
+        zone_strategy=zone_strategy,
         shared_putaway_labor=shared_putaway_labor,
         replenishment_enabled=replenishment_enabled,
+        proactive_replenishment=proactive_replenishment,
         eval_days=eval_days,
     )
 
 
 @st.cache_data(show_spinner=False)
 def _cached_replay_html(source: str, scenario: str, days: int):
-    tables = get_tables() if source == "live" else None
-    context = get_context() if source == "live" else None
+    tables = get_tables() if source in ("live", "compare") else None
+    context = get_context() if source in ("live", "compare") else None
+    if source == "compare":
+        return build_dashboard_comparison_replay_html(tables, context, days=days)
     return build_dashboard_replay_html(source=source, tables=tables, context=context, scenario=scenario, days=days)
 
 
@@ -1265,19 +1314,31 @@ def view_whatif(lang: str, tables, context):
     cross_train = opt1.checkbox("Çapraz eğitim (rampa desteği)" if tr else "Cross-train pickers to assist dock", value=False)
     eval_days = opt2.selectbox("Simülasyon penceresi (gün)" if tr else "Evaluation window (days)", [5, 7, 14], index=1)
 
-    with st.expander("Faz 5 operasyonel gerçekçilik ayarları" if tr else "Phase 5 operational realism options"):
+    with st.expander("Faz 5–6 operasyonel gerçekçilik ayarları" if tr else "Phase 5–6 operational realism options"):
         o1, o2, o3, o4 = st.columns(4)
         use_planned_waves = o1.checkbox("4× planlı dalga salınımı" if tr else "4x planned waves", value=False)
         zone_picking = o2.checkbox("2-bölge toplama" if tr else "2-zone picking", value=False)
         shared_labor = o3.checkbox("Paylaşımlı mal kabul işgücü" if tr else "Shared putaway labor", value=False)
         replenishment = o4.checkbox("Raf ikmali (replenishment)" if tr else "Reserve replenishment", value=False)
+        o5, o6 = st.columns(2)
+        zone_strategy = o5.selectbox(
+            "Bölge stratejisi" if tr else "Zone strategy",
+            ["load_balanced", "contiguous"],
+            disabled=not zone_picking,
+        )
+        proactive_replen = o6.checkbox(
+            "Proaktif (s, S) arka plan ikmali" if tr else "Proactive (s, S) background replenishment",
+            value=False,
+            disabled=not replenishment,
+        )
 
     if st.button(t("wi_run", lang), type="primary"):
         with st.spinner("Simülasyon koşuyor..." if tr else "Running simulation..."):
             st.session_state["whatif_res"] = _cached_whatif(
                 n_pickers, n_load_teams, release_h, staging_cap,
                 slotting, dispatch, batching, routing, loading, cross_train,
-                use_planned_waves, zone_picking, shared_labor, replenishment, eval_days,
+                use_planned_waves, zone_picking, zone_strategy, shared_labor,
+                replenishment, proactive_replen, eval_days,
             )
 
     res = st.session_state.get("whatif_res")
@@ -1351,13 +1412,37 @@ def view_replay3d(lang: str, tables, context):
 
     src_choice = st.radio(
         "Kaynak" if tr else "Replay source",
-        options=["fixture", "live"],
-        format_func=lambda k: ("Örnek kontrat günü (replay_mini)" if tr else "Contract fixture (replay_mini)") if k == "fixture" else ("Canlı 1 günlük simülasyon" if tr else "Live 1-day simulation"),
+        options=["fixture", "live", "compare"],
+        format_func=lambda k: (
+            ("Örnek kontrat günü (replay_mini)" if tr else "Contract fixture (replay_mini)")
+            if k == "fixture"
+            else (
+                ("Canlı 1 günlük simülasyon" if tr else "Live 1-day simulation")
+                if k == "live"
+                else ("Yan Yana Karşılaştırma (Taban vs Optimize)" if tr else "Side-by-Side (Baseline vs Optimised)")
+            )
+        ),
         horizontal=True,
     )
 
+    dl_name = "warehouse_replay_3d.html"
+    dl_label = t("r3d_download", lang)
     if src_choice == "fixture":
         html_str, bundle = _cached_replay_html("fixture", "fixture", 1)
+    elif src_choice == "compare":
+        if context is None:
+            st.warning(t("artifacts_missing", lang))
+            return
+        if st.button(t("r3d_build_compare", lang), type="primary"):
+            with st.spinner("Yan yana 3B karşılaştırma üretiliyor..." if tr else "Building side-by-side 3D comparison..."):
+                st.session_state["replay3d_compare"] = _cached_replay_html("compare", "compare", 1)
+        cmp_pair = st.session_state.get("replay3d_compare")
+        if cmp_pair is None:
+            st.info("Karşılaştırma için yukarıdaki düğmeye basın veya `replay_mini` örneğini seçin." if tr else "Click the button above to render a side-by-side comparison, or switch to the contract fixture.")
+            return
+        html_str, bundle = cmp_pair
+        dl_name = "compare_replay.html"
+        dl_label = t("r3d_dl_compare", lang)
     else:
         if context is None:
             st.warning(t("artifacts_missing", lang))
@@ -1372,11 +1457,11 @@ def view_replay3d(lang: str, tables, context):
             return
         html_str, bundle = live_pair
 
-    components.html(html_str, height=680, scrolling=False)
+    components.html(html_str, height=700, scrolling=False)
     st.download_button(
-        t("r3d_download", lang),
+        dl_label,
         data=html_str.encode("utf-8"),
-        file_name="warehouse_replay_3d.html",
+        file_name=dl_name,
         mime="text/html",
     )
 
@@ -1523,6 +1608,8 @@ def main():
         st.caption(f"{t('calibration_source', lang)}: **{meta['calibration_source']}**")
         if context is None:
             st.error(t("artifacts_missing", lang))
+        elif getattr(context, "is_lightweight", False):
+            st.caption(t("cold_start_note", lang))
 
     st.title(t("app_title", lang))
     st.caption(t("app_subtitle", lang))

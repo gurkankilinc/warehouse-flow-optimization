@@ -13,7 +13,11 @@ import pandas as pd
 from config import CONFIG, PickingConfig, PolicyConfig, SimulationConfig, TruckConfig, WarehouseConfig
 from src.policies.slotting import affinity_slotting, build_cooccurrence
 from src.replay.events import EventLogger, read_events, slice_event_window
-from src.replay.export import build_replay_bundle, render_replay_html
+from src.replay.export import (
+    build_replay_bundle,
+    render_comparison_replay_html,
+    render_replay_html,
+)
 from src.replay.layout import build_layout
 from src.simulation.engine import Policies, StochasticStreams, run_simulation
 
@@ -21,6 +25,7 @@ __all__ = [
     "compute_roi",
     "run_whatif_comparison",
     "build_dashboard_replay_html",
+    "build_dashboard_comparison_replay_html",
 ]
 
 _ROOT = Path(__file__).resolve().parents[1]
@@ -105,8 +110,10 @@ def run_whatif_comparison(
     cross_train_loading: bool = False,
     wave_schedule_h: tuple[float, ...] | None = None,
     zone_picking: bool = False,
+    zone_strategy: str = "contiguous",
     shared_putaway_labor: bool = False,
     replenishment_enabled: bool = False,
+    proactive_replenishment: bool = False,
     eval_days: int = 7,
     seed: int | None = None,
     warehouse_cfg: WarehouseConfig | None = None,
@@ -220,8 +227,10 @@ def run_whatif_comparison(
             cross_train_loading=bool(cross_train_loading),
             wave_schedule_h=wave_schedule_h,
             zone_picking=bool(zone_picking),
+            zone_strategy=str(zone_strategy),
             shared_putaway_labor=bool(shared_putaway_labor),
             replenishment_enabled=bool(replenishment_enabled),
+            proactive_replenishment=bool(proactive_replenishment),
             name="whatif_custom",
         ),
         streams=streams,
@@ -319,3 +328,27 @@ def build_dashboard_replay_html(
         {"run_id": f"live_{days}d", "scenario": scenario},
     )
     return render_replay_html(bundle), bundle
+
+
+def build_dashboard_comparison_replay_html(
+    tables: dict[str, pd.DataFrame],
+    context: Any,
+    *,
+    days: int = 1,
+    left_label: str = "Baseline",
+    right_label: str = "Optimised",
+) -> tuple[str, dict[str, Any]]:
+    """Run paired baseline vs optimised slices and render side-by-side 3D comparison HTML."""
+    _, left_bundle = build_dashboard_replay_html(
+        "live", tables=tables, context=context, scenario="baseline", days=days
+    )
+    _, right_bundle = build_dashboard_replay_html(
+        "live", tables=tables, context=context, scenario="optimized", days=days
+    )
+    html_str = render_comparison_replay_html(
+        left_bundle,
+        right_bundle,
+        left_label=left_label,
+        right_label=right_label,
+    )
+    return html_str, {"left": left_bundle, "right": right_bundle}
