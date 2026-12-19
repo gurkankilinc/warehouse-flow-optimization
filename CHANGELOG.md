@@ -3,6 +3,23 @@
 All notable changes to `warehouse-flow-optimization` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.0.0] - 2026-12-19
+
+### Added
+- **3D Digital Twin v2 (`src/replay/export.py`, `app/viewer3d/viewer.html`, `app/viewer3d/compare_viewer.html`):**
+  - Aisle heat-map floor overlay and interactive order/truck lifecycle inspector highlighting exact pick bins → staging → dock door paths.
+  - Synchronized side-by-side dual-canvas comparison replay (`--compare` CLI flag and Streamlit Replay tab).
+- **Standalone Executive Reporting (`src/reporting/executive.py`, `GET /reports/executive`, `python -m src.cli report`):**
+  - Print-ready offline bilingual (EN/TR) HTML reports with pure inline SVG charts, plus Markdown and JSON exports integrated into REST API and dashboard.
+- **Bottleneck Remediation & B2C vs B2B Studies (`src/simulation/engine.py`, `src/experiments/profile_and_bottleneck_study.py`):**
+  - Load-balanced zone partitioning (`zone_strategy="load_balanced"`): recovers +9.63 pp on-time (`0.8783 → 0.9746`) and cuts walk/line (`7.73 → 6.76 m`).
+  - Proactive `(s, S)` background replenishment (`proactive_replenishment=True`): cuts inline stockouts by 79% (`13,153.3 → 2,776.3`) and lifts on-time from `0.7106 → 0.8425` (+13.19 pp).
+  - Full-scale `reports/bottleneck_remediation.csv` and `reports/b2c_vs_b2b_study.csv` exposing B2B vs small-basket B2C batching trade-offs.
+- **Cold-Start Demo Mode (`app/cold_start.py`) & `v1.0.0` Quality Gates (`tests/test_phase6_quality_and_coldstart.py`):**
+  - Leakage-free lightweight fallback context when cached LightGBM models are absent.
+  - AST parse, conflict-marker, `__all__`, wildcard-import, notebook JSON, and OpenAPI 3.1 route-parity tests, plus `ruff` critical checks in `.github/workflows/ci.yml`.
+- **Notebook:** Added Section 10 to `notebooks/02_models_and_results.ipynb` with Phase 6 remediation & B2C/B2B tables and charts.
+
 ## [0.5.0] - 2026-12-16
 
 ### Added

@@ -578,13 +578,16 @@ src/features/                demand features (leakage-free by construction)
 src/models/                  ML-1 demand, ML-2 pick time, ML-3 SLA risk
 src/policies/                slotting, reslotting, dispatch, batching, routing
 src/experiments/             comparison, ablation, Phase 1 & Phase 3 studies, parallel runner
-src/replay/                  v1 event log contract, layout, track builder, 3D HTML exporter
+src/replay/                  v1 event log contract, layout, track builder, 3D HTML & compare exporter
 src/erp/                     WMS/ERP schema, bidirectional adapter, document builder, CSV I/O
+src/reporting/               standalone offline HTML/Markdown/JSON executive report generator
 src/api/                     Starlette/Uvicorn REST API with OpenAPI `/docs`
-app/dashboard.py             11-tab Streamlit demo (Turkish and English)
+app/dashboard.py             11-tab Streamlit demo (Turkish and English, cold-start enabled)
+app/cold_start.py            lightweight leakage-free fallback context without LightGBM cache
 app/whatif.py                What-If simulation backend, ROI calculator, 3D replay helper
 app/erp_workflow.py          Live ERP CSV upload, validation, and scenario execution workflow
-app/viewer3d/viewer.html     self-contained Three.js 3D replay viewer template
+app/viewer3d/viewer.html     self-contained offline 3D replay viewer (aisle heat & inspector)
+app/viewer3d/compare_viewer.html  side-by-side synchronized dual-canvas 3D comparison viewer
 app/theme.py                 palette, CSS, and the one place the building is drawn
 app/svg_map.py               animated floor plan for the order journey
 app/i18n.py                  TR/EN string table
@@ -595,7 +598,7 @@ data/sample/                 committed extracts so the data is visible without r
 reports/                     result tables, committed so the numbers can be checked
 Dockerfile                   container image definition for API and dashboard services
 docker-compose.yml           multi-service local stack definition
-CHANGELOG.md                 release history from v0.1.0 through v0.5.0
+CHANGELOG.md                 release history from v0.1.0 through v1.0.0
 ```
 
 ## Running it
@@ -623,7 +626,9 @@ python -m src.cli slotting-study --workers 8 # 109-day horizon backtest & affini
 python -m src.cli ml3-study --workers 8      # ML-3 calibration & on-policy retraining study
 python -m src.cli routing-reslotting-study --workers 8  # Or-opt routing & rolling re-slotting
 python -m src.cli operations-study --workers 8          # waves, zones, shared labor & replenishment
-python -m src.cli replay-export tests/fixtures/replay_mini --out ./out  # offline 3D HTML
+python -m src.cli profile-study --workers 12            # proactive s,S, balanced zones & B2C vs B2B
+python -m src.cli report --out reports/executive_report.html --lang en  # standalone HTML/MD/JSON report
+python -m src.cli replay-export tests/fixtures/replay_mini --out ./out  # offline 3D HTML (add --compare DIR)
 python -m src.cli erp-import tests/fixtures/replay_mini --out ./out     # validate ERP CSVs
 python -m src.cli api --host 127.0.0.1 --port 8000                      # Starlette REST API
 python -m src.cli dashboard                  # 11-tab interactive Streamlit app
@@ -662,11 +667,49 @@ Stated plainly, because a project that lists none has not looked:
   implemented in Phase 5 as configurable extensions rather than retroactive edits to the
   Phase 1 baseline numbers.
 
+## Phase 6 (`v1.0.0`): Digital Twin v2, Executive Report & Bottleneck Remediation
+
+Version `1.0.0` closes the operational bottlenecks exposed in Phase 5, adds a standalone
+executive reporting engine, upgrades the offline 3D viewer, and adds zero-setup cold-start
+mode plus AST/OpenAPI quality gates:
+
+- **3D Digital Twin v2 (`app/viewer3d/viewer.html`, `app/viewer3d/compare_viewer.html`, `src/replay/export.py`):**
+  Aisle heat-map floor overlay, interactive order/truck lifecycle inspector highlighting
+  exact pick bins → staging → dock door paths, and a synchronized side-by-side dual-canvas
+  Baseline vs Optimised comparison viewer (`--compare` flag and dashboard tab).
+- **Standalone Executive Report (`src/reporting/executive.py`, `GET /reports/executive`):**
+  Zero-dependency print-ready HTML (with pure inline SVG ablation & load-curve charts),
+  Markdown, and JSON reports in English and Turkish, available via `python -m src.cli report`,
+  the REST API, and one-click dashboard downloads.
+- **Cold-Start Demo Mode (`app/cold_start.py`) & Quality Gates (`tests/test_phase6_quality_and_coldstart.py`):**
+  Automatic leakage-free fallback context when no cached LightGBM bundle exists, plus AST,
+  `__all__`, wildcard-import, notebook JSON, and OpenAPI 3.1 route-parity gates.
+
+### Phase 6 experimental results (`reports/bottleneck_remediation.csv`, `reports/b2c_vs_b2b_study.csv`)
+
+**Remediating Phase 5 bottlenecks (3 CRN replications, 6 weeks):**
+
+| Scenario | On-time | Δ vs `baseline_opt` (95% CI) | Dist / line | Key finding |
+|---|---|---|---|---|
+| `baseline_opt` | 0.9777 | — | 7.78 m | Frictionless reference |
+| `zone_contiguous_2z` | 0.8783 | −9.94 pp [−10.76, −9.13] | 7.73 m | Front-zone skew starves back zone |
+| `zone_balanced_2z` | **0.9746** | −0.31 pp [−0.56, −0.06] | **6.76 m** | Recovers **+9.63 pp** & cuts walk **−1.02 m/line** |
+| `replen_reactive` | 0.7106 | −26.71 pp [−28.45, −24.96] | 6.45 m | 13,153.3 inline stockouts block pickers |
+| `replen_proactive_sS` | **0.8425** | −13.52 pp [−15.78, −11.26] | 6.76 m | **+13.19 pp** recovery; stockouts **−79%** (2,776.3) |
+| `smart_ops_combined` | 0.8114 | −16.63 pp [−19.24, −14.01] | **5.37 m** | Lowest walk/line (−31.0% vs reference) |
+
+**B2B wholesale vs B2C e-commerce profile comparison (3 paired replications, 4× wave pooling for B2C):**
+
+| Profile | `baseline` on-time (dist/line, orders/tour) | `full_optimised` on-time (dist/line, orders/tour) | Takeaway |
+|---|---|---|---|
+| `B2B_wholesale` (~25 lines) | 0.9400 (9.46 m, 3.30) | **0.9847** (**8.80 m**, 2.30) | +4.47 pp on-time, −6.97% walk/line |
+| `B2C_ecommerce` (1–4 lines) | 0.8996 (**8.08 m**, **18.83**) | 0.9044 (9.14 m, 7.87) | Aisle-overlap `batch_savings` exits early on tiny baskets (+13.1% walk) |
+
 ## Future work
 
-Multi-retailer e-commerce demand calibration (small-basket 1–3 line profiles), field
-measurement of dock set-up and loading service times, and side-by-side synchronous 3D
-replay comparison of baseline vs optimised runs with congestion heat overlays.
+Field measurement of dock set-up and loading service times on a live facility, and a
+density-aware B2C batching policy that avoids early stopping on non-overlapping 1–2 line
+e-commerce orders.
 
 ---
 
@@ -1142,6 +1185,26 @@ yapılandırılabilir Faz 5 operasyonel uzantıları içerir:
   `zone_picking_2z` `0,8783` (`−9,94 yp`, `5.874` konsolidasyon olayı), `shared_labor` `0,8964`
   (`−8,13 yp`, mal kabulde `907,6` saat), `replenishment` `0,7106` (`−26,71 yp`, `13.153` raf ikmali)
   ve `realistic_combined` `0,7712` (`−20,65 yp`) olur.
+
+#### Faz 6 (`v1.0.0`): Dijital İkiz v2, Yönetici Raporu ve Darboğaz İyileştirmeleri
+
+- **3B Dijital İkiz v2 (`app/viewer3d/viewer.html`, `compare_viewer.html`):** Koridor ısı haritası,
+  sipariş/kamyon yaşam döngüsü denetçisi (raf → staging → rampa izi) ve senkron kameralı yan yana
+  karşılaştırma oynatıcısı (`--compare`).
+- **Otomatik Yönetici Raporu (`src/reporting/executive.py`, `GET /reports/executive`):** Gömülü SVG
+  grafikli, çevrimdışı HTML / Markdown / JSON raporlar (EN/TR, CLI `report` ve dashboard indirme).
+- **Hafif Cold-Start Modu (`app/cold_start.py`) ve Kalite Kapıları:** LightGBM önbelleği olmadan
+  otomatik demo çalışması ve AST, `__all__`, notebook JSON ve OpenAPI rota eşliği testleri.
+- **Darboğaz iyileştirme sonuçları (`reports/bottleneck_remediation.csv`):**
+  Yük dengeli bölgeleme (`zone_balanced_2z`), bitişik bölmeye kıyasla zamanında sevkiyatı
+  `0,8783 → 0,9746` (**+9,63 yp**) yükseltip satır başı yürümeyi `7,73 → 6,76 m`'ye indirdi.
+  Proaktif `(s, S)` arka plan ikmali (`replen_proactive_sS`), reaktif ikmaldeki stok tükenmelerini
+  `13.153,3 → 2.776,3` (**−%79**) azaltıp zamanında sevkiyatı `0,7106 → 0,8425` (**+13,19 yp**)
+  seviyesine taşıdı.
+- **B2B vs B2C profil kıyası (`reports/b2c_vs_b2b_study.csv`):**
+  `B2B_wholesale` profilinde `full_optimised` zamanında sevkiyatı `0,9400 → 0,9847` (`+4,47 yp`)
+  çıkarıp yürümeyi `−%6,97` kısaltırken, küçük sepetli `B2C_ecommerce` profilinde koridor çakışmalı
+  `batch_savings` erken çıktığı için tur başı sipariş `18,83 → 7,87`'ye düştü ve yürüme `+%13,1` arttı.
 
 ### Sınırlar
 
