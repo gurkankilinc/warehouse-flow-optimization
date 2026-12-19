@@ -38,6 +38,14 @@ COMMANDS: dict[str, tuple[str, str]] = {
         "src.experiments.operations_study",
         "Run wave schedule, zone picking, shared labor, and replenishment study",
     ),
+    "profile-study": (
+        "src.experiments.profile_and_bottleneck_study",
+        "Run proactive replenishment, load-balanced zones, and B2C vs B2B study",
+    ),
+    "report": (
+        "src.reporting.executive",
+        "Generate standalone HTML/Markdown/JSON executive summary report",
+    ),
     "replay-export": ("src.replay.export", "Export replay.json and offline replay.html"),
     "erp-import": ("src.erp.io", "Import and validate ERP CSV tables"),
     "api": ("src.api.app", "Launch the Starlette/Uvicorn REST API server"),

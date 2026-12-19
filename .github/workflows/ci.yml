@@ -24,7 +24,10 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          pip install -r requirements.txt ruff
+
+      - name: Run ruff critical checks
+        run: ruff check config.py src/ app/ tests/ --select E9,F63,F7,F82
 
       - name: Run test suite
         run: pytest tests/ -v
@@ -32,4 +35,4 @@ jobs:
       - name: Smoke check CLI and dashboard modules
         run: |
           python -m src.cli --help
-          python -c "import src.api.app, app.erp_workflow, app.whatif, app.i18n, app.theme, app.svg_map, src.policies.reslotting; print('Imports OK')"
+          python -c "import src.api.app, src.reporting.executive, app.cold_start, app.erp_workflow, app.whatif, app.i18n, app.theme, app.svg_map, src.policies.reslotting; print('Imports OK')"
